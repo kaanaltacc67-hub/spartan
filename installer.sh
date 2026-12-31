@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Spartan Installer (Live Output, SSL-ready NGINX, no Redis)
-# Distros: Ubuntu/Debian, CentOS/RHEL/Alma/Rocky, Fedora
-# Made by HDBento & Anthony S
 
 set -euo pipefail
 trap 'echo "[ERR] An error occurred at line ${LINENO} while executing: ${BASH_COMMAND}" | tee /dev/tty >&2' ERR
@@ -29,7 +26,6 @@ USED_APP_DIR=0
 mkdir -p "$(dirname "$LOG")"
 exec > >(tee -a "$LOG") 2>&1
 
-# -------- Pretty output helpers --------
 ts() { date +"%Y-%m-%d %H:%M:%S"; }
 hr() { printf -- "---------------------------------------------------------------------\n"; }
 section() { hr; echo "[$(ts)] >>> $*"; hr; }
@@ -58,11 +54,6 @@ have(){ command -v "$1" >/dev/null 2>&1; }
 die(){ echo; hr; echo "ERROR: $*" >&2; echo "See log: $LOG"; hr; exit 1; }
 error(){ echo; hr; echo "ERROR: $*" >&2; echo "See log: $LOG"; hr; }
 
-
-# -------- Numbered terminal menu helpers --------
-# Read directly from the controlling terminal. This keeps interactive prompts
-# working when the installer itself is piped into bash (curl ... | bash), where
-# stdin contains the remaining script instead of user input.
 read_tty() {
     local __var="$1"
     local __mode="${2-}"
@@ -432,9 +423,10 @@ no_apache(){
     else
         section "No apache cave diver found"
     fi
+
+    nginx_stop_conflicting_services
 }
 
-# ---------------- Menus ----------------
 main_menu(){
     CHOICE="$(menu_select "Welcome to the Spartan installer. Choose an option:" \
         "install|Install Spartan" \
@@ -499,7 +491,6 @@ choose_db_engine(){
     section "DB engine: ${DB_ENGINE}"
 }
 
-# ---------------- DB Wizard ----------------
 DB_HOST="127.0.0.1"; DB_PORT="3306"; DB_NAME="dezerx"; DB_USER="dezer"; DB_PASS=""
 db_collect(){
     if [[ "$ASSUME_YES" == 0 ]]; then
@@ -563,13 +554,12 @@ db_create(){
     local SQL="
     CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\`;
     CREATE USER IF NOT EXISTS '${DB_USER}'@'${DB_HOST}' IDENTIFIED BY '${SQL_PASS}';
+    ALTER USER '${DB_USER}'@'${DB_HOST}' IDENTIFIED BY '${SQL_PASS}';
     GRANT ALL PRIVILEGES ON \`${DB_NAME}\`.* TO '${DB_USER}'@'${DB_HOST}' WITH GRANT OPTION;
     FLUSH PRIVILEGES;"
     section "Create database & user"
     mysql_exec "$SQL" || die "Failed to create database/user. Check root access."
 }
-
-# ---------------- Package Ops ----------------
 
 enable_php_repo_and_update(){
     case "$DISTRO_ID" in
@@ -756,7 +746,6 @@ install_composer(){
         return 0
     fi
     
-    # Fallback to the installer
     local temp_installer
     temp_installer="$(mktemp)"
     
@@ -774,7 +763,6 @@ install_composer(){
     return 1
 }
 
-# ---------------- Project Download ----------------
 download_and_extract(){
     local TMPDIR ARCHIVE EXTRACT SRC TOP_COUNT
 
@@ -821,7 +809,6 @@ download_and_extract(){
     echo "App synced to ${APP_DIR}"
 }
 
-# ---------------- PHP-FPM helpers ----------------
 find_php_fpm_service(){ systemctl list-unit-files --type=service | awk '/php.*-fpm\.service/ {print $1}' | sort -r | head -n1; }
 php_minor(){ php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || echo "${PHP_VER}"; }
 start_php_fpm(){
@@ -881,8 +868,6 @@ php_find_fpm_conf_dir(){
     return 1
 }
 
-# ---------------- ionCube ----------------
-
 prepare_ioncube(){
     local PHPV ARCH URL TMP TAR SO DST CUR_VER NEW_VER INI
     PHPV="$(php_minor)"
@@ -923,7 +908,6 @@ prepare_ioncube(){
         run "Installing ionCube ${NEW_VER}" bash -lc "install -m 0644 '$SO' '$DST'"
     fi
 
-
     INI="zend_extension=/usr/local/ioncube/ioncube_loader_lin_${PHPV}.so"
     if [[ -d "/etc/php/${PHPV}/cli/conf.d" ]]; then
         run "Write ionCube ini (CLI)" bash -lc "echo '$INI' > /etc/php/${PHPV}/cli/conf.d/00-ioncube.ini"
@@ -936,7 +920,6 @@ prepare_ioncube(){
     restart_php_fpm
 }
 
-# ---------------- NGINX layout & config ----------------
 nginx_layout_detect(){
     NGINX_AVAIL="/etc/nginx/sites-available"
     NGINX_ENABLED="/etc/nginx/sites-enabled"
@@ -968,6 +951,57 @@ nginx_enable_site(){
     fi
 }
 
+nginx_stop_conflicting_services(){
+    local svc
+    for svc in caddy apache2 httpd lighttpd lsws openlitespeed; do
+        if systemctl cat "$svc" >/dev/null 2>&1; then
+            if systemctl is-active --quiet "$svc" || systemctl is-enabled --quiet "$svc" 2>/dev/null; then
+                section "Stopping conflicting web server: ${svc}"
+                run "Stop ${svc}.service" systemctl stop "$svc" || true
+                run "Disable ${svc}.service" systemctl disable "$svc" || true
+            fi
+        fi
+    done
+}
+
+nginx_listen_conflicts(){
+    if ! command -v ss >/dev/null 2>&1; then
+        return 0
+    fi
+    ss -ltnp 2>/dev/null | awk 'NR>1 && ($4 ~ /:80$/ || $4 ~ /:443$/) && $0 !~ /"nginx"/ {print $0}'
+}
+
+nginx_print_failure(){
+    section "NGINX failed to start. Diagnostics:"
+    systemctl status nginx --no-pager -l 2>&1 | tail -n 30 || true
+    journalctl -u nginx -n 30 --no-pager 2>&1 || true
+    if command -v ss >/dev/null 2>&1; then
+        section "Processes listening on ports 80/443:"
+        ss -ltnp 2>/dev/null | awk 'NR==1 || $4 ~ /:80$/ || $4 ~ /:443$/' || true
+    fi
+}
+
+ensure_nginx_running(){
+    nginx_stop_conflicting_services
+
+    local conflicts
+    conflicts="$(nginx_listen_conflicts || true)"
+    if [[ -n "$conflicts" ]]; then
+        section "Port 80/443 is occupied by another process:"
+        printf '%s\n' "$conflicts"
+        die "Stop the process using port 80/443 and run the installer again."
+    fi
+
+    if ! run "Enable/start nginx" systemctl enable --now nginx; then
+        nginx_print_failure
+        die "NGINX could not be started."
+    fi
+    if ! run "Restart nginx" systemctl restart nginx; then
+        nginx_print_failure
+        die "NGINX could not be restarted."
+    fi
+}
+
 configure_nginx_http_only(){
     local sock; sock="$(php_fpm_socket)"
     nginx_layout_detect
@@ -977,6 +1011,7 @@ configure_nginx_http_only(){
 server {
     listen 80;
     server_name ${DOMAIN};
+    client_max_body_size 100m;
 
     root ${APP_DIR}/public;
     index index.php index.html;
@@ -1010,9 +1045,11 @@ server {
 EOF"
     nginx_enable_site
     start_php_fpm
-    run "Test nginx configuration" nginx -t || true
-    run "Enable/start nginx" systemctl enable --now nginx
-    run "Restart nginx" systemctl restart nginx
+    if ! run "Test nginx configuration" nginx -t; then
+        nginx_print_failure
+        die "NGINX configuration test failed."
+    fi
+    ensure_nginx_running
 }
 
 configure_nginx_ssl(){
@@ -1030,6 +1067,7 @@ server {
     listen 443 ssl;
     http2 on;
     server_name ${DOMAIN};
+    client_max_body_size 100m;
 
     root ${APP_DIR}/public;
     index index.php index.html;
@@ -1081,18 +1119,21 @@ server {
     }
 }
 EOF"
-    [[ "$NGINX_MODE" == "debian" ]] && run "Enable site (symlink)" nginx_enable_site
+    if [[ "$NGINX_MODE" == "debian" ]]; then
+        run "Enable site (symlink)" nginx_enable_site
+    fi
     start_php_fpm
-    run "Test nginx configuration" nginx -t || true
-    run "Restart nginx" systemctl restart nginx || true
+    if ! run "Test nginx configuration" nginx -t; then
+        nginx_print_failure
+        die "NGINX configuration test failed."
+    fi
+    ensure_nginx_running
 }
 
-# ---------------- APP bootstrap (.env, composer, npm, artisan) ----------------
 detect_web_user_group(){
     local user="" group="" proc_user pid candidates conf_file detection_method=""
     APP_USER="$APP_USER_DEFAULT"; APP_GROUP="$APP_GROUP_DEFAULT"
     
-
     if [[ "$WEB" == "nginx" ]]; then
         conf_file=(/etc/nginx/nginx.conf)
         for cfg in "${conf_file[@]}"; do
@@ -1125,7 +1166,6 @@ detect_web_user_group(){
         candidates=(apache2 httpd apache)
     fi
     
-    # Get user from pid using systemctl and group using id
     if [[ -z "${user}" || -z "${group}" ]]; then
         if command -v systemctl >/dev/null 2>&1; then
             for svc in "${candidates[@]}"; do
@@ -1156,7 +1196,6 @@ detect_web_user_group(){
         fi
     fi
 
-    # Fallback to id if systemctl isn't active/installed
     if [[ -z "${user}" || -z "${group}" ]]; then
         for u in "${candidates[@]}"; do
             if id "$u" >/dev/null 2>&1; then
@@ -1168,7 +1207,6 @@ detect_web_user_group(){
         done
     fi
     
-    # Last fallback to the defaults
     if [[ -z "${user}" || -z "${group}" ]]; then
         user="$APP_USER_DEFAULT"
         group="$APP_GROUP_DEFAULT"
@@ -1189,6 +1227,29 @@ config_php_fpm(){
 
     run "Updating listen user to ${APP_USER} in: ${cfg}" sed -Ei "s|^[[:space:]]*;?[[:space:]]*listen\.owner.*|listen.owner = ${APP_USER}|" "${cfg}"
     run "Updating listen group to ${APP_GROUP} in: ${cfg}" sed -Ei "s|^[[:space:]]*;?[[:space:]]*listen\.group.*|listen.group = ${APP_GROUP}|" "${cfg}"
+    restart_php_fpm
+}
+
+config_upload_limits(){
+    local fpm_dir cli_dir
+    fpm_dir="$(php_find_fpm_conf_dir)"
+    cli_dir="${fpm_dir%/fpm/conf.d}/cli/conf.d"
+
+    run "Create PHP upload limit config (FPM)" bash -c "cat > '${fpm_dir}/99-spartan-uploads.ini' <<EOF
+upload_max_filesize = 100M
+post_max_size = 100M
+memory_limit = 512M
+max_execution_time = 300
+max_input_time = 300
+EOF"
+
+    if [[ -d "${cli_dir}" ]]; then
+        run "Create PHP upload limit config (CLI)" bash -c "cat > '${cli_dir}/99-spartan-uploads.ini' <<EOF
+upload_max_filesize = 100M
+post_max_size = 100M
+EOF"
+    fi
+
     restart_php_fpm
 }
 
@@ -1267,7 +1328,6 @@ app_env_setup(){
         run "Create empty .env" touch "${APP_DIR}/.env"
     fi
     
-
     env_write_value "APP_NAME" "DezerX Spartan"
     env_write_value "APP_ENV" "production"
     env_write_value "APP_DEBUG" "false"
@@ -1279,7 +1339,6 @@ app_env_setup(){
     env_write_value "DB_USERNAME" "${DB_USER}"
     env_write_value "DB_PASSWORD" "${DB_PASS}"
 }
-
 
 app_install_steps(){
     COMPOSER_CMD="$(command -v composer || echo 'php /usr/local/bin/composer')"
@@ -1389,8 +1448,6 @@ EOF"
     run "Enable & start dezerx.service" bash -lc "systemctl daemon-reload && systemctl enable dezerx.service && systemctl restart dezerx.service || true"
 }
 
-# ---------------- Certbot ----------------
-
 install_certbot_pkgs(){
     case "$DISTRO_ID" in
         debian|ubuntu)
@@ -1439,7 +1496,6 @@ create_self_signed_certs(){
     fi
 }
 
-# ---- HTTPS flip after certbot ----
 flip_app_url_to_https(){
     if [[ -f "${APP_DIR}/.env" ]]; then
         section "Flip APP_URL to https://${DOMAIN}"
@@ -1451,7 +1507,6 @@ flip_app_url_to_https(){
     fi
 }
 
-# Backup/Restore logic for updates
 app_maintenance_on(){
     if [[ -f "${APP_DIR}/artisan" ]]; then
         run "artisan down (maintenance mode)" bash -lc "cd '${APP_DIR}' && php artisan down || true"
@@ -1618,6 +1673,12 @@ app_find_web(){
     if systemctl is-active --quiet nginx 2>/dev/null; then
         WEB="nginx"
     elif systemctl is-active --quiet apache2 2>/dev/null || systemctl is-active --quiet httpd 2>/dev/null; then
+        WEB="apache"
+    elif [[ -f /etc/nginx/conf.d/dezerx.conf || -f /etc/nginx/sites-available/dezerx.conf ]]; then
+        WEB="nginx"
+    elif systemctl is-enabled --quiet nginx 2>/dev/null; then
+        WEB="nginx"
+    elif systemctl cat apache2 >/dev/null 2>&1 || systemctl cat httpd >/dev/null 2>&1; then
         WEB="apache"
     else
         die "No supported web server detected (nginx or apache)."
@@ -1999,8 +2060,6 @@ EOF
     exit 0
 }
 
-# ---------------- Flow ----------------
-
 parse_args "$@"
 
 [[ "$SHOW_HELP" == 1 ]] && show_help
@@ -2024,19 +2083,16 @@ else
 fi
 
 if [[ "$CHOICE" == "install" ]]; then
-    # Installation logic
     ask_domain
     ask_app_dir
     choose_webserver
     choose_db_engine
     db_collect
 
-    # A resume
     Summary
 
     download_and_extract
 
-    # Now install system stack & app deps
     install_php_stack
     install_webserver
     no_apache
@@ -2046,10 +2102,10 @@ if [[ "$CHOICE" == "install" ]]; then
     install_composer
     prepare_ioncube
 
-    # App setup & build
     detect_web_user_group
     config_php_fpm
     config_opcache
+        config_upload_limits
     app_env_setup
     app_install_steps
     apply_permissions
@@ -2142,13 +2198,11 @@ if [[ "$CHOICE" == "install" ]]; then
 
     exit 0
 elif [[ "$CHOICE" == "update" ]]; then
-    # Get all needed variables
     app_maintenance_on
     app_get_dir
     app_get_var
     detect_web_user_group
 
-    # Backup app
     if ! create_backups; then
         app_maintenance_off
         die "Couldn't make backups. Aborting"
@@ -2163,17 +2217,16 @@ elif [[ "$CHOICE" == "update" ]]; then
         install_php_stack
         prepare_ioncube
         config_opcache
-        # Install and set perms
+        config_upload_limits
         app_setup_dir
         app_update_steps
         apply_permissions
         setup_cron
         setup_systemd_queue
 
-        # Restart services
         if [[ "$WEB" == "nginx" ]]; then
             restart_php_fpm
-            run "Restart nginx" systemctl restart nginx
+            ensure_nginx_running
         elif [[ "$WEB" == "apache" ]]; then
             run "Restart Apache" systemctl restart apache2 || systemctl restart httpd
         else
