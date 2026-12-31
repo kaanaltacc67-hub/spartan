@@ -60,6 +60,26 @@ error(){ echo; hr; echo "ERROR: $*" >&2; echo "See log: $LOG"; hr; }
 
 
 # -------- Numbered terminal menu helpers --------
+# Read directly from the controlling terminal. This keeps interactive prompts
+# working when the installer itself is piped into bash (curl ... | bash), where
+# stdin contains the remaining script instead of user input.
+read_tty() {
+    local __var="$1"
+    local __mode="${2-}"
+    local __value=""
+
+    if [[ "$__mode" == "silent" ]]; then
+        if ! { IFS= read -rs __value < /dev/tty; } 2>/dev/null; then
+            return 1
+        fi
+    else
+        if ! { IFS= read -r __value < /dev/tty; } 2>/dev/null; then
+            return 1
+        fi
+    fi
+    printf -v "$__var" '%s' "$__value"
+}
+
 menu_select() {
     local prompt="$1"
     shift
@@ -78,7 +98,7 @@ menu_select() {
             printf '  %d) %s\n' "$((i + 1))" "${labels[$i]}" >&2
         done
         printf 'Select an option [1-%d]: ' "${#values[@]}" >&2
-        if ! IFS= read -r choice; then
+        if ! read_tty choice; then
             printf '\n' >&2
             return 1
         fi
@@ -100,7 +120,7 @@ prompt_input() {
     else
         printf '%s: ' "$prompt" >&2
     fi
-    if ! IFS= read -r answer; then
+    if ! read_tty answer; then
         printf '\n' >&2
         return 1
     fi
@@ -115,7 +135,7 @@ prompt_password() {
     local answer=""
 
     printf '%s: ' "$prompt" >&2
-    if ! IFS= read -rs answer; then
+    if ! read_tty answer silent; then
         printf '\n' >&2
         return 1
     fi
@@ -128,7 +148,7 @@ confirm_yes() {
     local answer=""
 
     printf '%s [y/N]: ' "$prompt" >&2
-    if ! IFS= read -r answer; then
+    if ! read_tty answer; then
         printf '\n' >&2
         return 1
     fi
