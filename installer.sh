@@ -2,11 +2,10 @@
 set -euo pipefail
 trap 'echo "[ERR] Installer failed at line ${LINENO}." >&2' ERR
 
-TITLE="DezerX Spartan Installer"
+TITLE="DezerX Spartan"
 LOG="/var/log/spartan_installer.log"
 DOMAIN=""
 APP_DIR="/var/www/spartan"
-APP_DEFAULT_DIR="/var/www/spartan"
 readonly SPARTAN_URL="https://raw.githubusercontent.com/kaanaltacc67-hub/spartan/main/spartan.zip"
 ARCHIVE_FILE=""
 RELEASE_DIR=""
@@ -17,7 +16,9 @@ APP_GROUP_DEFAULT="www-data"
 PHP_VER="8.4"
 
 ACTION=""
-ASSUME_YES=0
+WEB=""
+DB_ENGINE=""
+certbot_choice=""
 SHOW_HELP=0
 NONINTERACTIVE=0
 USED_APP_DIR=0
@@ -111,14 +112,6 @@ install_essentials(){
         ;;
         *) die "Distro not supported $DISTRO_ID" ;;
     esac
-    
-    if ! have whiptail; then
-        case "$DISTRO_ID" in
-            debian|ubuntu) pkgs+=(whiptail) ;;
-            fedora|centos|rhel|almalinux|rocky) pkgs+=(newt) ;;
-            *) die "Distro not supported $DISTRO_ID" ;;
-        esac
-    fi
     
     pm_install "Installing essential dependencies" "${pkgs[@]}"
 }
@@ -333,119 +326,170 @@ no_apache(){
     fi
 }
 
+open_terminal(){
+    if ! { command exec 3<>/dev/tty; } 2>/dev/null || [[ ! -t 3 ]]; then
+        printf '%s\n' 'Etkileşimli terminal bulunamadı. SSH ile bağlanırken -t kullanın veya --non-interactive seçeneklerini belirtin.' >&2
+        exit 1
+    fi
+}
+
+cancel_install(){
+    printf '\nİşlem iptal edildi.\n' >&3
+    exit 0
+}
+
+prompt_value(){
+    local field="$1" label="$2" fallback="${3-}" mode="${4-}" answer
+    local -a options=(-r -u 3)
+    [[ "$mode" == hidden ]] && options+=(-s)
+    printf '%s' "$label" >&3
+    [[ -z "$fallback" ]] || printf ' [%s]' "$fallback" >&3
+    printf ' > ' >&3
+    if ! IFS= read "${options[@]}" answer; then
+        printf '\nTerminal girişi kapandı. İşlem durduruldu.\n' >&3
+        exit 1
+    fi
+    [[ "$mode" != hidden ]] || printf '\n' >&3
+    answer="${answer%$'\r'}"
+    printf -v "$field" '%s' "${answer:-$fallback}"
+}
+
+choose_number(){
+    local field_name="$1" heading="$2" default_number="$3" choice_num item i=1
+    shift 3
+    printf '\n%s\n' "$heading" >&3
+    for item in "$@"; do
+        printf '  %d) %s\n' "$i" "$item" >&3
+        i=$((i + 1))
+    done
+    printf '  0) Çıkış\n' >&3
+    while :; do
+        prompt_value choice_num "Seçiminiz" "$default_number"
+        [[ "$choice_num" != 0 ]] || cancel_install
+        if [[ "$choice_num" =~ ^[1-9]$ ]] && (( choice_num <= $# )); then
+            printf -v "$field_name" '%s' "$choice_num"
+            return 0
+        fi
+        printf 'Lütfen 0 ile %d arasında bir sayı girin.\n' "$#" >&3
+    done
+}
+
+confirm_action(){
+    local decision
+    choose_number decision "$1" 2 "Evet, devam et" "Hayır, iptal et"
+    [[ "$decision" == 1 ]] || cancel_install
+}
+
 main_menu(){
-    CHOICE=$(whiptail --title "$TITLE" --menu "Welcome to the DezerX Spartan installer.\n\nChoose an option:" 14 70 3 \
-        "install" "Install DezerX Spartan" \
-        "update" "Update DezerX Spartan" \
-        "uninstall" "Delete DezerX Spartan" 3>&1 1>&2 2>&3) || { echo "Operation cancelled."; exit 0; }
+    local selected
+    choose_number selected "$TITLE" "" "Yeni kurulum" "Mevcut kurulumu güncelle" "Spartan'ı kaldır"
+    case "$selected" in
+        1) CHOICE=install ;;
+        2) CHOICE=update ;;
+        3) CHOICE=uninstall ;;
+    esac
+}
+
+valid_host(){
+    [[ ${#1} -le 253 && "$1" =~ ^[[:alnum:]]([[:alnum:]-]*[[:alnum:]])?(\.[[:alnum:]]([[:alnum:]-]*[[:alnum:]])?)*$ ]]
 }
 
 ask_domain(){
-    if [[ -z "$DOMAIN" ]]; then
-        while :; do
-            DOMAIN=$(whiptail --title "$TITLE" --inputbox "Enter your primary domain (e.g. example.com)\nThis will be used for vHost, APP_URL and SSL." 10 70 "" 3>&1 1>&2 2>&3) || exit 1
-            [[ -n "$DOMAIN" ]] && break
-            whiptail --title "$TITLE" --msgbox "Domain is required." 8 50
-        done
-    else
-        echo "Skipping domain prompt, using provided domain."
-    fi
-    CERT_DIR="/etc/letsencrypt/live/${DOMAIN}"
-    section "Domain set to: ${DOMAIN}"
+    while ! valid_host "$DOMAIN"; do
+        if [[ "$NONINTERACTIVE" == 1 ]]; then
+            die "Geçersiz alan adı."
+        fi
+        [[ -z "$DOMAIN" ]] || printf 'Yalnızca alan adını girin. Örnek: panel.example.com\n' >&3
+        prompt_value DOMAIN "Alan adı (ör. panel.example.com)"
+    done
+    CERT_DIR="/etc/letsencrypt/live/$DOMAIN"
 }
 
 ask_app_dir(){
-    local default_dir="$APP_DIR"
-    if [[ "$ASSUME_YES" == 1 ]]; then
-        echo "Assuming yes, using default dir."
-    else
-        if [[ "$NONINTERACTIVE" == 0 && "$APP_DIR" == "$APP_DEFAULT_DIR" && "$USED_APP_DIR" == 0 ]]; then
-            APP_DIR=$(whiptail --title "$TITLE" --inputbox "Application directory (DocumentRoot = APP_DIR/public)\n\nEdit if needed:" 12 70 "$default_dir" 3>&1 1>&2 2>&3) || exit 1
-        else
-            echo "Skipping app dir prompt, using provided app dir."
-        fi
+    if [[ "$NONINTERACTIVE" == 0 && "$USED_APP_DIR" == 0 ]]; then
+        prompt_value APP_DIR "Spartan dizini" "$APP_DIR"
     fi
-    section "APP_DIR set to: ${APP_DIR}"
-}
-
-ask_update_app_dir(){
-    local default_dir="$APP_DIR"
-    APP_DIR=$(whiptail --title "$TITLE" --inputbox "Please Provide the path to the application directory (Where spartan is installed)\n\nEdit:" 12 70 "$default_dir" 3>&1 1>&2 2>&3) || exit 1
-    section "APP_DIR set to: ${APP_DIR}"
-}
-
-choose_webserver(){
-    if [[ -z "${WEB:-}" ]]; then
-        WEB=$(whiptail --title "$TITLE" --radiolist "Select your web server" 15 70 2 \
-            "nginx"  "Nginx (recommended)" ON \
-            "apache" "Apache (not a option)" OFF \
-        3>&1 1>&2 2>&3) || exit 1
-    else
-        echo "Skipping webserver prompt, using provided webserver."
-    fi
-    [[ "$WEB" == "apache" ]] && exit 1
-    section "Web server: ${WEB}"
+    validate_app_dir
 }
 
 choose_db_engine(){
-    if [[ -z "${DB_ENGINE:-}" ]]; then
-    DB_ENGINE=$(whiptail --title "$TITLE" --radiolist "Choose database server" 12 70 2 \
-        "mariadb" "MariaDB Server" ON \
-        "mysql"   "MySQL Server" OFF \
-    3>&1 1>&2 2>&3) || exit 1
-    else
-        echo "Skipping database type prompt, using provided database type."
+    local selected
+    if [[ -z "$DB_ENGINE" ]]; then
+        choose_number selected "Veritabanı sunucusu" 1 "MariaDB" "MySQL"
+        case "$selected" in
+            1) DB_ENGINE=mariadb ;;
+            2) DB_ENGINE=mysql ;;
+        esac
     fi
-    section "DB engine: ${DB_ENGINE}"
+}
+
+choose_ssl(){
+    local selected
+    if [[ -z "$certbot_choice" ]]; then
+        choose_number selected "SSL ayarı" 1 "Let's Encrypt ile HTTPS kur" "Şimdilik HTTP kullan" "Kendinden imzalı sertifika oluştur"
+        case "$selected" in
+            1) certbot_choice=install ;;
+            2) certbot_choice=later ;;
+            3) certbot_choice=assume ;;
+        esac
+    fi
 }
 
 DB_HOST="127.0.0.1"; DB_PORT="3306"; DB_NAME="dezerx"; DB_USER="dezer"; DB_PASS=""
 db_collect(){
-    if [[ "$ASSUME_YES" == 0 ]]; then
-        DB_HOST=$(whiptail --title "$TITLE" --inputbox "Database Host" 10 70 "${DB_HOST}" 3>&1 1>&2 2>&3) || exit 1
-        DB_PORT=$(whiptail --title "$TITLE" --inputbox "Database Port" 10 70 "${DB_PORT}" 3>&1 1>&2 2>&3) || exit 1
-        DB_NAME=$(whiptail --title "$TITLE" --inputbox "Database Name" 10 70 "${DB_NAME}" 3>&1 1>&2 2>&3) || exit 1
-        DB_USER=$(whiptail --title "$TITLE" --inputbox "Database User" 10 70 "${DB_USER}" 3>&1 1>&2 2>&3) || exit 1
-    else
-        echo "Assuming yes, using default settings for database setup"
-    fi
+    local repeated
+    [[ "$NONINTERACTIVE" == 0 ]] || return 0
+    printf '\nEnter ile köşeli parantezdeki değeri kullanabilirsiniz.\n' >&3
     while :; do
-        [[ "$ASSUME_YES" == 0 ]] && DB_PASS=$(whiptail --title "$TITLE" --passwordbox "Database Password\n\nUse a strong unique password.\n\nLeave empty to auto-generate one." 12 70 3>&1 1>&2 2>&3)
-        if [[ -z "$DB_PASS" ]]; then
-            DB_PASS=$(openssl rand -hex 16)
-            if [[ "$ASSUME_YES" == 0 ]]; then
-                whiptail --title "$TITLE" --msgbox "No password entered, a secure password was generated for you:\n\n${DB_PASS}\n\nSave it somewhere safe. (it will be written to the .env file)" 14 70
-            else
-                echo "Generated a database password. It will be saved in the application .env file."
-            fi
-            break
-        fi
-        
-        DB_PASS2=$(whiptail --title "$TITLE" --passwordbox "Confirm Password" 12 70 3>&1 1>&2 2>&3) || exit 1
-        
-        if [[ "$DB_PASS" == "$DB_PASS2" ]]; then
-            break
-        fi
-        
-        whiptail --title "$TITLE" --msgbox "Passwords do not match. Please try again." 10 60
+        prompt_value DB_HOST "Veritabanı adresi" "127.0.0.1"
+        if valid_host "$DB_HOST" || [[ "$DB_HOST" =~ ^[[:xdigit:]:]+:[[:xdigit:]:]+$ ]]; then break; fi
+        printf 'Geçerli bir sunucu adı veya IP adresi girin.\n' >&3
     done
-    if [[ "$ASSUME_YES" == 0 ]]; then
-        whiptail --title "$TITLE" --yesno "Database configuration:\n\nHost: ${DB_HOST}\nPort: ${DB_PORT}\nName: ${DB_NAME}\nUser: ${DB_USER}\n\nProceed to create database and user?" 14 70 || exit 1
-        section "DB config confirmed: ${DB_USER}@${DB_HOST}:${DB_PORT}/${DB_NAME}"
-    else
-        section "DB config: ${DB_USER}@${DB_HOST}:${DB_PORT}/${DB_NAME}"
-    fi
+    while :; do
+        prompt_value DB_PORT "Bağlantı noktası" "3306"
+        if [[ "$DB_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( DB_PORT <= 65535 )); then break; fi
+        printf '1 ile 65535 arasında bir sayı girin.\n' >&3
+    done
+    while :; do
+        prompt_value DB_NAME "Veritabanı adı" "dezerx"
+        [[ "$DB_NAME" =~ ^[a-zA-Z0-9_-]+$ ]] && break
+        printf 'Harf, rakam, tire veya alt çizgi kullanın.\n' >&3
+    done
+    while :; do
+        prompt_value DB_USER "Veritabanı kullanıcısı" "dezer"
+        [[ "$DB_USER" =~ ^[a-zA-Z0-9_.-]+$ ]] && break
+        printf 'Harf, rakam, nokta, tire veya alt çizgi kullanın.\n' >&3
+    done
+    while :; do
+        prompt_value DB_PASS "Veritabanı parolası (otomatik oluşturmak için Enter)" "" hidden
+        [[ -n "$DB_PASS" ]] || break
+        prompt_value repeated "Parolayı tekrar girin" "" hidden
+        [[ "$DB_PASS" == "$repeated" ]] && break
+        printf 'Parolalar eşleşmiyor. Tekrar deneyin.\n' >&3
+    done
 }
 
 mysql_exec(){
-    local SQL="$1"
-    if mysql --protocol=socket -uroot -e "SELECT 1;" >/dev/null 2>&1; then mysql --protocol=socket -uroot -e "$SQL"; return $?; fi
-    if mysql -uroot -e "SELECT 1;" >/dev/null 2>&1; then mysql -uroot -e "$SQL"; return $?; fi
-    local ROOTPW; ROOTPW=$(whiptail --title "$TITLE" --passwordbox "Enter MySQL/MariaDB root password" 10 70 3>&1 1>&2 2>&3) || return 1
-    mysql -uroot -p"${ROOTPW}" -e "$SQL"
+    local SQL="$1" ROOTPW
+    if mysql --protocol=socket -uroot -e "SELECT 1;" >/dev/null 2>&1; then
+        mysql --protocol=socket -uroot <<< "$SQL"
+    elif mysql -uroot -e "SELECT 1;" >/dev/null 2>&1; then
+        mysql -uroot <<< "$SQL"
+    else
+        if [[ "$NONINTERACTIVE" == 1 ]]; then
+            printf 'Veritabanı yöneticisi için parolasız yerel oturum açılamadı.\n' >&2
+            return 1
+        fi
+        prompt_value ROOTPW "MySQL/MariaDB root parolası" "" hidden
+        MYSQL_PWD="$ROOTPW" mysql -uroot <<< "$SQL"
+    fi
 }
 
 db_create(){
+    if [[ -z "$DB_PASS" ]]; then
+        DB_PASS=$(openssl rand -hex 16)
+        echo "Otomatik oluşturulan veritabanı parolası .env dosyasına kaydedilecek."
+    fi
     local SQL_PASS="${DB_PASS//\\/\\\\}"
     SQL_PASS="${SQL_PASS//\'/\\\'}"
     local SQL="
@@ -572,7 +616,7 @@ EOF"
                 pm_install nginx
             ;;
             centos|rhel|almalinux|rocky)
-                run "Installing yum-utils" yum install yum-utils
+                run "Installing yum-utils" yum -y install yum-utils
                 
                 run "Creating /etc/yum.repos.d/nginx.repo" bash -lc " cat > '/etc/yum.repos.d/nginx.repo' <<'EOF'
 [nginx-stable]
@@ -592,7 +636,7 @@ gpgkey=https://nginx.org/keys/nginx_signing.key
 module_hotfixes=true
 EOF"
                 run "Enabling nginx mainline packages" yum-config-manager --enable nginx-mainline
-                run "installing nginx" sudo yum install nginx
+                run "Installing nginx" yum -y install nginx
             ;;
         esac
         run "Starting nginx" systemctl start nginx || true
@@ -1382,17 +1426,6 @@ restore_backups() {
     die "Backups restored!"
 }
 
-app_get_dir() {
-    if [[ ! -d "${APP_DIR}" || -z "$(ls -A -- "$APP_DIR" 2>/dev/null)" ]]; then
-        if [[ "$NONINTERACTIVE" == 0 ]]; then
-            ask_update_app_dir
-        else
-            echo "APP directory doesn't exist or is empty."
-            exit 1
-        fi
-    fi
-}
-
 app_find_web(){
     if systemctl is-active --quiet nginx 2>/dev/null; then
         WEB="nginx"
@@ -1481,39 +1514,58 @@ app_setup_dir(){
     fi
 }
 
-Summary(){
-    if [[ "$ASSUME_YES" == 0 ]]; then
-        whiptail --title "$TITLE" --yesno "Summary:\n
-Domain: ${DOMAIN}
-App dir: ${APP_DIR}
-Web server: ${WEB}
-Database engine: ${DB_ENGINE}
-
-DB Host: ${DB_HOST}
-DB Port: ${DB_PORT}
-DB Name: ${DB_NAME}
-DB User: ${DB_USER}
-
-Source: ${ARCHIVE_FILE:-$SPARTAN_URL}
-
-Proceed with installation (live output)?" 22 72 || exit 1
-    else
-        cat <<EOF
-
-Summary:
-- Source = ${ARCHIVE_FILE:-$SPARTAN_URL}
-- Domain = ${DOMAIN}
-- App dir = ${APP_DIR}
-- Web server = ${WEB}
-
-- Database engine = ${DB_ENGINE}
-- DB Host = ${DB_HOST}
-- DB Port = ${DB_PORT}
-- DB Name = ${DB_NAME}
-- DB User = ${DB_USER}
-
-EOF
+show_plan(){
+    local ssl_label
+    case "$certbot_choice" in
+        install) ssl_label="Let's Encrypt" ;;
+        later) ssl_label="HTTP" ;;
+        assume) ssl_label="Kendinden imzalı sertifika" ;;
+    esac
+    printf '\nKurulum özeti\n'
+    printf '  Alan adı      %s\n  Dizin         %s\n' "$DOMAIN" "$APP_DIR"
+    printf '  Web sunucusu  %s\n  SSL           %s\n' "$WEB" "$ssl_label"
+    printf '  Veritabanı    %s (%s@%s:%s/%s)\n' "$DB_ENGINE" "$DB_USER" "$DB_HOST" "$DB_PORT" "$DB_NAME"
+    printf '  Kaynak        %s\n' "${ARCHIVE_FILE:-$SPARTAN_URL}"
+    if [[ "$NONINTERACTIVE" == 0 ]]; then
+        confirm_action "Sistem paketleri güncellenecek ve Spartan kurulacak. Devam edilsin mi?"
     fi
+}
+
+collect_options(){
+    if [[ "$NONINTERACTIVE" == 0 ]]; then
+        open_terminal
+    fi
+    if [[ -z "$ACTION" ]]; then
+        main_menu
+    else
+        CHOICE="$ACTION"
+    fi
+
+    case "$CHOICE" in
+        install)
+            ask_domain
+            ask_app_dir
+            WEB="${WEB:-nginx}"
+            [[ "$WEB" == nginx ]] || die "Yeni kurulumda yalnızca Nginx destekleniyor."
+            choose_db_engine
+            db_collect
+            choose_ssl
+            show_plan
+            ;;
+        update)
+            ask_app_dir
+            [[ -f "$APP_DIR/.env" ]] || die "Spartan dizininde .env bulunamadı."
+            if [[ "$NONINTERACTIVE" == 0 ]]; then
+                confirm_action "Sistem paketleri ve $APP_DIR içindeki Spartan kurulumu güncellensin mi?"
+            fi
+            ;;
+        uninstall)
+            ask_app_dir
+            printf '\nDizin ve içindeki tüm dosyalar kalıcı olarak silinecek. Veritabanı ve harici yedekler korunacak.\n' >&3
+            confirm_action "$APP_DIR silinsin mi?"
+            ;;
+        test) db_collect ;;
+    esac
 }
 
 verify_webserver(){
@@ -1704,7 +1756,6 @@ parse_args() {
                 ;;
             --non-interactive)
                 NONINTERACTIVE=1
-                ASSUME_YES=1
                 shift
                 ;;
             -h|--help)
@@ -1761,8 +1812,7 @@ Options:
     --install                   Install into a new or empty directory
     --update                    Update an existing installation
     --delete, --uninstall       Delete the application directory (no DB removal)
-    --non-interactive           hides all confirmation and configuration dialogs
-                                (used for 1 line installs/updates)
+    --non-interactive           Run without terminal prompts (install or update)
 
     --app-dir=PATH              Sets the application directory (DocumentRoot = PATH/public)
                                 You can also use the spaced form:  --app-dir PATH
@@ -1776,7 +1826,7 @@ Options:
                                 You can also use the spaced form:  --domain HOSTNAME
 
     --webserver=SERVER          Sets the web server to install and configure.
-                                Accepted values:  nginx | apache (apache not supported atm)
+                                Supported value: nginx
                                 You can also use the spaced form:  --webserver SERVER
 
     --db-type=ENGINE            Sets the database engine to install and configure.
@@ -1795,193 +1845,106 @@ EOF
     exit 0
 }
 
-parse_args "$@"
+main(){
+    parse_args "$@"
 
-[[ "$SHOW_HELP" == 1 ]] && show_help
-if [[ "$CHECK_ARCHIVE" == 1 ]]; then
-    have python3 || die "Python 3 is required to validate the archive."
-    [[ -n "$ARCHIVE_FILE" ]] || have curl || die "curl is required for downloading."
-    stage_release
-    exit 0
-fi
-[[ "$NONINTERACTIVE" == 1 ]] && noninteractive_checks
-
-need_root
-mkdir -p "$(dirname "$LOG")"
-touch "$LOG"
-chmod 600 "$LOG"
-exec > >(tee -a "$LOG") 2>&1
-detect_os
-
-if [[ "$NONINTERACTIVE" == 0 ]] && ! have whiptail; then
-    case "$DISTRO_ID" in
-        debian|ubuntu) apt-get update; pm_install whiptail ;;
-        *) pm_install newt ;;
-    esac
-fi
-if [[ -z "$ACTION" ]]; then
-    main_menu
-else
-    CHOICE="$ACTION"
-fi
-if [[ "$CHOICE" == "install" || "$CHOICE" == "update" ]]; then
-    if ! have python3 || { [[ -z "$ARCHIVE_FILE" ]] && ! have curl; }; then
-        case "$DISTRO_ID" in debian|ubuntu) apt-get update ;; esac
-        pm_install python3 curl ca-certificates
+    [[ "$SHOW_HELP" == 1 ]] && show_help
+    if [[ "$CHECK_ARCHIVE" == 1 ]]; then
+        have python3 || die "Python 3 is required to validate the archive."
+        [[ -n "$ARCHIVE_FILE" ]] || have curl || die "curl is required for downloading."
+        stage_release
+        exit 0
     fi
-    stage_release
-    pm_update_upgrade 0
-    install_essentials
-fi
+    [[ "$NONINTERACTIVE" == 1 ]] && noninteractive_checks
 
-if [[ "$CHOICE" == "install" ]]; then
+    need_root
+    collect_options
 
-    ask_domain
-    ask_app_dir
-    choose_webserver
-    choose_db_engine
-    db_collect
-
-    Summary
-
-    deploy_release
-    
-    install_php_stack
-    install_webserver
-    no_apache
-    install_nodejs_lts
-    install_db_engine
-    db_create
-    install_composer
-    
-    detect_web_user_group
-    config_php_fpm
-    config_opcache
-    app_env_setup
-    app_install_steps
-    apply_permissions
-    setup_cron
-    setup_systemd_queue
-    
-    configure_nginx_http_only
-    if [[ -n "${certbot_choice-}" ]]; then
-        echo "Skipping certbot/ssl prompt, using provided ssl mode."
-    elif [[ "$ASSUME_YES" == 1 ]]; then
-        certbot_choice="install"
-        echo "Assuming certbot/ssl mode as install."
-    else
-        certbot_choice=$(whiptail --title "$TITLE" --menu "Install SSL with Certbot for ${DOMAIN} now?" 11 70 3 "install" "(run certbot automatically)" "later" "(skip SSL completely)" "assume" "(https template with self-signed certs)" 3>&1 1>&2 2>&3) || true
+    mkdir -p "$(dirname "$LOG")"
+    touch "$LOG"
+    chmod 600 "$LOG"
+    exec > >(tee -a "$LOG") 2>&1
+    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+    detect_os
+    if [[ "$CHOICE" == "install" || "$CHOICE" == "update" ]]; then
+        if ! have python3 || { [[ -z "$ARCHIVE_FILE" ]] && ! have curl; }; then
+            case "$DISTRO_ID" in debian|ubuntu) apt-get update ;; esac
+            pm_install python3 curl ca-certificates
+        fi
+        stage_release
+        pm_update_upgrade 0
+        install_essentials
     fi
 
-    if [[ "$WEB" == "nginx" ]]; then
-        case "$certbot_choice" in
-            install)
-                install_certbot_pkgs
-                run_certbot_webroot
-                configure_nginx_ssl
-                flip_app_url_to_https
-                ;;
-            later)
-                section "Chose HTTP only."
-                ;;
-            assume)
-                section "Assuming SSL – base config for HTTPS."
-                install_certbot_pkgs
-                create_self_signed_certs
-                configure_nginx_ssl
-                flip_app_url_to_https
-                ;;
-            *)
-                section "unexpected response – skipping SSL setup."
-                ;;
-        esac
-    else
-        case "$certbot_choice" in
-            install)
-                install_certbot_pkgs
-                run "Certbot (apache)" certbot --apache -d "${DOMAIN}" || true
-                flip_app_url_to_https
-                ;;
-            later)
-                section "User chose to install SSL later (Apache)."
-                ;;
-            assume)
-                section "Assuming SSL template for Apache – enabling SSL vhost"
-                install_certbot_pkgs
-                flip_app_url_to_https
-                ;;
-            *)   section "Dialog cancelled – skipping Apache SSL setup."
-                ;;
-        esac
-
-    fi
-    
-    app_maintenance_off
-
-    section "All done!"
-    echo
-    hr 
-    echo "Summary:"
-    hr
-    echo "- Domain:       ${DOMAIN:-}"
-    echo "- App Path:     ${APP_DIR:-}"
-    echo "- Web server:   ${WEB:-}"
-    [[ "${certbot_choice:-}" != "later" && -n "${certbot_choice:-}" ]] && echo "- SSL Path:     /etc/letsencrypt/live/${DOMAIN:-}/"
-    echo "- DB:"
-    echo "-  Engine:      ${DB_ENGINE:-}"
-    echo "-  Connection:  ${DB_USER:-}@${DB_HOST:-}:${DB_PORT:-}/${DB_NAME:-}"
-    echo "- Logs:"
-    echo "-  Script:      ${LOG:-}"
-    echo "-  Spartan:     ${APP_DIR:-}/storage/logs/laravel.log"
-    [[ "${WEB:-}" == "nginx" ]] && echo "-  nginx:       /var/log/nginx/error.log" || echo "-  apache:      /var/log/httpd/error.log"
-    hr
-    echo "Useful Commands:"
-    hr
-    echo "- Check Services: systemctl status dezerx.service"
-    echo "- Check Cron:     crontab -l"
-    echo "- Check Logs:     tail -n 50 -f ${APP_DIR:-}/storage/logs/laravel.log"
-    hr
-    echo
-
-    exit 0
-elif [[ "$CHOICE" == "update" ]]; then
-    app_get_dir
-    validate_app_dir
-    app_get_var
-    detect_web_user_group
-
-    create_backups
-    safe_update() {
-        update_status=0
-        trap 'cleanup_release; if [[ $update_status -eq 0 ]]; then restore_backups; fi' EXIT
-        app_maintenance_on
+    if [[ "$CHOICE" == "install" ]]; then
         deploy_release
-        install_php_stack
-        config_opcache
 
-        app_setup_dir
-        app_update_steps
+        install_php_stack
+        install_webserver
+        no_apache
+        install_nodejs_lts
+        install_db_engine
+        db_create
+        install_composer
+
+        detect_web_user_group
+        config_php_fpm
+        config_opcache
+        app_env_setup
+        app_install_steps
         apply_permissions
         setup_cron
         setup_systemd_queue
-        
-        if [[ "$WEB" == "nginx" ]]; then
-            restart_php_fpm
-            run "Restart nginx" systemctl restart nginx
-        elif [[ "$WEB" == "apache" ]]; then
-            run "Restart Apache" systemctl restart apache2 || systemctl restart httpd
-        else
-            echo "Unknown web server, cannot restart." | tee -a "$LOG"
-        fi
-        
-        app_maintenance_off
-        update_status=1
 
-        trap - EXIT
+        configure_nginx_http_only
+        if [[ "$WEB" == "nginx" ]]; then
+            case "$certbot_choice" in
+                install)
+                    install_certbot_pkgs
+                    run_certbot_webroot
+                    configure_nginx_ssl
+                    flip_app_url_to_https
+                    ;;
+                later)
+                    section "Chose HTTP only."
+                    ;;
+                assume)
+                    section "Assuming SSL – base config for HTTPS."
+                    install_certbot_pkgs
+                    create_self_signed_certs
+                    configure_nginx_ssl
+                    flip_app_url_to_https
+                    ;;
+                *)
+                    section "unexpected response – skipping SSL setup."
+                    ;;
+            esac
+        else
+            case "$certbot_choice" in
+                install)
+                    install_certbot_pkgs
+                    run "Certbot (apache)" certbot --apache -d "${DOMAIN}" || true
+                    flip_app_url_to_https
+                    ;;
+                later)
+                    section "User chose to install SSL later (Apache)."
+                    ;;
+                assume)
+                    section "Assuming SSL template for Apache – enabling SSL vhost"
+                    install_certbot_pkgs
+                    flip_app_url_to_https
+                    ;;
+                *)   section "SSL setup skipped."
+                    ;;
+            esac
+
+        fi
+
+        app_maintenance_off
 
         section "All done!"
         echo
-        hr 
+        hr
         echo "Summary:"
         hr
         echo "- Domain:       ${DOMAIN:-}"
@@ -2003,50 +1966,109 @@ elif [[ "$CHOICE" == "update" ]]; then
         echo "- Check Logs:     tail -n 50 -f ${APP_DIR:-}/storage/logs/laravel.log"
         hr
         echo
-    }
-    safe_update
-    exit 0
-elif [[ "$CHOICE" == "uninstall" ]]; then
-    validate_app_dir
-    whiptail --title "$TITLE" --yesno "Are you sure you want to delete the application at ${APP_DIR}?\nThis will NOT delete the database or any backups you may have created.\n\nThis action cannot be undone." 15 70 || exit 1
-    if [[ -d "$APP_DIR" ]]; then
-        run "Remove application directory ${APP_DIR}" rm -rf "$APP_DIR"
-        echo "Application at ${APP_DIR} has been deleted."
-        echo "Note: Database and backups are NOT deleted."
+
+        exit 0
+    elif [[ "$CHOICE" == "update" ]]; then
+        validate_app_dir
+        app_get_var
+        detect_web_user_group
+
+        create_backups
+        safe_update() {
+            update_status=0
+            trap 'cleanup_release; if [[ $update_status -eq 0 ]]; then restore_backups; fi' EXIT
+            app_maintenance_on
+            deploy_release
+            install_php_stack
+            config_opcache
+
+            app_setup_dir
+            app_update_steps
+            apply_permissions
+            setup_cron
+            setup_systemd_queue
+
+            if [[ "$WEB" == "nginx" ]]; then
+                restart_php_fpm
+                run "Restart nginx" systemctl restart nginx
+            elif [[ "$WEB" == "apache" ]]; then
+                run "Restart Apache" systemctl restart apache2 || systemctl restart httpd
+            else
+                echo "Unknown web server, cannot restart." | tee -a "$LOG"
+            fi
+
+            app_maintenance_off
+            update_status=1
+
+            trap - EXIT
+
+            section "All done!"
+            echo
+            hr
+            echo "Summary:"
+            hr
+            echo "- Domain:       ${DOMAIN:-}"
+            echo "- App Path:     ${APP_DIR:-}"
+            echo "- Web server:   ${WEB:-}"
+            [[ "${certbot_choice:-}" != "later" && -n "${certbot_choice:-}" ]] && echo "- SSL Path:     /etc/letsencrypt/live/${DOMAIN:-}/"
+            echo "- DB:"
+            echo "-  Engine:      ${DB_ENGINE:-}"
+            echo "-  Connection:  ${DB_USER:-}@${DB_HOST:-}:${DB_PORT:-}/${DB_NAME:-}"
+            echo "- Logs:"
+            echo "-  Script:      ${LOG:-}"
+            echo "-  Spartan:     ${APP_DIR:-}/storage/logs/laravel.log"
+            [[ "${WEB:-}" == "nginx" ]] && echo "-  nginx:       /var/log/nginx/error.log" || echo "-  apache:      /var/log/httpd/error.log"
+            hr
+            echo "Useful Commands:"
+            hr
+            echo "- Check Services: systemctl status dezerx.service"
+            echo "- Check Cron:     crontab -l"
+            echo "- Check Logs:     tail -n 50 -f ${APP_DIR:-}/storage/logs/laravel.log"
+            hr
+            echo
+        }
+        safe_update
+        exit 0
+    elif [[ "$CHOICE" == "uninstall" ]]; then
+        validate_app_dir
+        if [[ -d "$APP_DIR" ]]; then
+            run "Remove application directory ${APP_DIR}" rm -rf "$APP_DIR"
+            echo "Application at ${APP_DIR} has been deleted."
+            echo "Note: Database and backups are NOT deleted."
+            exit 0
+        else
+            die "Application directory ${APP_DIR} does not exist."
+        fi
+    elif [[ "$CHOICE" == "test" ]]; then
+        echo "Ayarlar kontrol edildi."
+        echo
+        hr
+        echo "Summary:"
+        hr
+        echo "- Domain:       ${DOMAIN:-}"
+        echo "- App Path:     ${APP_DIR:-}"
+        echo "- Web server:   ${WEB:-}"
+        [[ "${certbot_choice:-}" != "later" && -n "${certbot_choice:-}" ]] && echo "- SSL Path:     /etc/letsencrypt/live/${DOMAIN:-}/"
+        echo "- DB:"
+        echo "-  Engine:      ${DB_ENGINE:-}"
+        echo "-  Connection:  ${DB_USER:-}@${DB_HOST:-}:${DB_PORT:-}/${DB_NAME:-}"
+        echo "- Logs:"
+        echo "-  Script:      ${LOG:-}"
+        echo "-  Spartan:     ${APP_DIR:-}/storage/logs/laravel.log"
+        [[ "${WEB:-}" == "nginx" ]] && echo "-  nginx:       /var/log/nginx/error.log" || echo "-  apache:      /var/log/httpd/error.log"
+        hr
+        echo "Useful Commands:"
+        hr
+        echo "- Check Services: systemctl status dezerx.service"
+        echo "- Check Cron:     crontab -l"
+        echo "- Check Logs:     tail -n 50 -f ${APP_DIR:-}/storage/logs/laravel.log"
+        hr
+        echo
+
         exit 0
     else
-        die "Application directory ${APP_DIR} does not exist."
+        echo "No valid choice made, exiting."
     fi
-elif [[ "$CHOICE" == "test" ]]; then
-    echo "test :3"
+}
 
-    db_collect
-
-    echo
-    hr 
-    echo "Summary:"
-    hr
-    echo "- Domain:       ${DOMAIN:-}"
-    echo "- App Path:     ${APP_DIR:-}"
-    echo "- Web server:   ${WEB:-}"
-    [[ "${certbot_choice:-}" != "later" && -n "${certbot_choice:-}" ]] && echo "- SSL Path:     /etc/letsencrypt/live/${DOMAIN:-}/"
-    echo "- DB:"
-    echo "-  Engine:      ${DB_ENGINE:-}"
-    echo "-  Connection:  ${DB_USER:-}@${DB_HOST:-}:${DB_PORT:-}/${DB_NAME:-}"
-    echo "- Logs:"
-    echo "-  Script:      ${LOG:-}"
-    echo "-  Spartan:     ${APP_DIR:-}/storage/logs/laravel.log"
-    [[ "${WEB:-}" == "nginx" ]] && echo "-  nginx:       /var/log/nginx/error.log" || echo "-  apache:      /var/log/httpd/error.log"
-    hr
-    echo "Useful Commands:"
-    hr
-    echo "- Check Services: systemctl status dezerx.service"
-    echo "- Check Cron:     crontab -l"
-    echo "- Check Logs:     tail -n 50 -f ${APP_DIR:-}/storage/logs/laravel.log"
-    hr
-    echo
-
-    exit 0
-else
-    echo "No valid choice made, exiting."
-fi
+main "$@" </dev/null
