@@ -1,29 +1,35 @@
 #!/usr/bin/env bash
-set -euo pipefail
-trap 'echo "[ERR] Installer failed at line ${LINENO}." >&2' ERR
+# Spartan Installer (Live Output, SSL-ready NGINX, no Redis)
+# Distros: Ubuntu/Debian, CentOS/RHEL/Alma/Rocky, Fedora
+# Made by HDBento & Anthony S
 
-TITLE="DezerX Spartan"
+set -euo pipefail
+trap 'echo "[ERR] An error occurred at line ${LINENO} while executing: ${BASH_COMMAND}" | tee /dev/tty >&2' ERR
+
+TITLE="Spartan Installer"
+SCRIPT_VERSION="1.0.0"
+PACKAGE_URL="https://raw.githubusercontent.com/kaanaltacc67-hub/spartan/main/spartan.zip"
 LOG="/var/log/spartan_installer.log"
 DOMAIN=""
 APP_DIR="/var/www/spartan"
-readonly SPARTAN_URL="https://raw.githubusercontent.com/kaanaltacc67-hub/spartan/main/spartan.zip"
-ARCHIVE_FILE=""
-RELEASE_DIR=""
-BACKUP_DIR=""
+APP_DEFAULT_DIR="/var/www/spartan"
+IONCUBE_DIR="/usr/local/ioncube"
+BACKUP_DIR="/tmp/spartan"
 CERT_DIR="/etc/letsencrypt/live/${DOMAIN}"
 APP_USER_DEFAULT="www-data"
 APP_GROUP_DEFAULT="www-data"
 PHP_VER="8.4"
 
 ACTION=""
-WEB=""
-DB_ENGINE=""
-certbot_choice=""
+ASSUME_YES=0
 SHOW_HELP=0
 NONINTERACTIVE=0
 USED_APP_DIR=0
-CHECK_ARCHIVE=0
 
+mkdir -p "$(dirname "$LOG")"
+exec > >(tee -a "$LOG") 2>&1
+
+# -------- Pretty output helpers --------
 ts() { date +"%Y-%m-%d %H:%M:%S"; }
 hr() { printf -- "---------------------------------------------------------------------\n"; }
 section() { hr; echo "[$(ts)] >>> $*"; hr; }
@@ -51,6 +57,83 @@ need_root(){ [[ $EUID -eq 0 ]] || { echo "Run as root (sudo)."; exit 1; }; }
 have(){ command -v "$1" >/dev/null 2>&1; }
 die(){ echo; hr; echo "ERROR: $*" >&2; echo "See log: $LOG"; hr; exit 1; }
 error(){ echo; hr; echo "ERROR: $*" >&2; echo "See log: $LOG"; hr; }
+
+
+# -------- Numbered terminal menu helpers --------
+menu_select() {
+    local prompt="$1"
+    shift
+    local -a values=()
+    local -a labels=()
+    local item choice i
+
+    for item in "$@"; do
+        values+=("${item%%|*}")
+        labels+=("${item#*|}")
+    done
+
+    while :; do
+        printf '\n%s\n' "$prompt" >&2
+        for ((i = 0; i < ${#values[@]}; i++)); do
+            printf '  %d) %s\n' "$((i + 1))" "${labels[$i]}" >&2
+        done
+        printf 'Select an option [1-%d]: ' "${#values[@]}" >&2
+        if ! IFS= read -r choice; then
+            printf '\n' >&2
+            return 1
+        fi
+        if [[ "$choice" =~ ^[1-9][0-9]*$ ]] && (( choice >= 1 && choice <= ${#values[@]} )); then
+            printf '%s' "${values[$((choice - 1))]}"
+            return 0
+        fi
+        printf 'Invalid selection. Enter a number between 1 and %d.\n' "${#values[@]}" >&2
+    done
+}
+
+prompt_input() {
+    local prompt="$1"
+    local default_value="${2-}"
+    local answer=""
+
+    if [[ -n "$default_value" ]]; then
+        printf '%s [%s]: ' "$prompt" "$default_value" >&2
+    else
+        printf '%s: ' "$prompt" >&2
+    fi
+    if ! IFS= read -r answer; then
+        printf '\n' >&2
+        return 1
+    fi
+    if [[ -z "$answer" ]]; then
+        answer="$default_value"
+    fi
+    printf '%s' "$answer"
+}
+
+prompt_password() {
+    local prompt="$1"
+    local answer=""
+
+    printf '%s: ' "$prompt" >&2
+    if ! IFS= read -rs answer; then
+        printf '\n' >&2
+        return 1
+    fi
+    printf '\n' >&2
+    printf '%s' "$answer"
+}
+
+confirm_yes() {
+    local prompt="$1"
+    local answer=""
+
+    printf '%s [y/N]: ' "$prompt" >&2
+    if ! IFS= read -r answer; then
+        printf '\n' >&2
+        return 1
+    fi
+    [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
 
 detect_os(){ source /etc/os-release || true; DISTRO_ID="${ID:-unknown}"; DISTRO_VER="${VERSION_ID:-}"; section "Detected OS: ${DISTRO_ID} ${DISTRO_VER}"; }
 
@@ -102,17 +185,17 @@ pm_update_upgrade(){
 
 install_essentials(){
     local pkgs=()
-    
+
     case "$DISTRO_ID" in
         debian|ubuntu)
-            pkgs=(curl apt-transport-https ca-certificates gnupg lsb-release jq python3 rsync tar file openssl procps cron diffutils)
+            pkgs=(curl apt-transport-https ca-certificates gnupg lsb-release jq unzip rsync tar file openssl procps cron diffutils)
         ;;
         fedora|centos|rhel|almalinux|rocky)
-            pkgs=(curl ca-certificates gnupg jq python3 rsync tar file openssl procps cronie diffutils)
+            pkgs=(curl ca-certificates gnupg jq unzip rsync tar file openssl procps cronie diffutils)
         ;;
         *) die "Distro not supported $DISTRO_ID" ;;
     esac
-    
+
     pm_install "Installing essential dependencies" "${pkgs[@]}"
 }
 
@@ -151,27 +234,11 @@ start_service(){
     return 1
 }
 
-validate_app_dir(){
-    [[ "$APP_DIR" == /* && ! -L "$APP_DIR" ]] || die "Use an absolute application directory, not a symlink."
-    APP_DIR=$(realpath -m -- "$APP_DIR")
-    [[ "$APP_DIR" != / && "$APP_DIR" =~ ^/[a-zA-Z0-9_./[:blank:]-]+$ ]] || die "Invalid application directory."
-    case "$CHOICE" in
-        install)
-            if [[ -e "$APP_DIR" ]]; then
-                [[ -d "$APP_DIR" && -z "$(ls -A -- "$APP_DIR")" ]] || die "Fresh installs require an empty directory. Use --update for an existing installation."
-            fi
-            ;;
-        update|uninstall)
-            [[ -f "$APP_DIR/artisan" && -f "$APP_DIR/composer.json" && -f "$APP_DIR/modules_statuses.json" ]] ||
-                die "No Spartan installation found in $APP_DIR."
-            ;;
-    esac
-}
-
 app_prepare_dir(){
-    validate_app_dir
-    run "Ensure application directory exists" mkdir -p -- "$APP_DIR"
-    [[ "$CHOICE" == "update" ]] || return 0
+    run "Ensuring app directory '${APP_DIR}' exists" bash -lc "mkdir -p '${APP_DIR}'"
+
+    [ -z "$APP_DIR" ] && { echo "'${APP_DIR}' is empty no need to delete anything."; return 0; }
+    [ "$APP_DIR" = "/" ] && { echo "Refusing to run on /"; return 1; }
 
     update_tmpdir=""
     css_save_methode=""
@@ -217,7 +284,7 @@ app_prepare_dir(){
             "${APP_DIR}/public" \
             "${APP_DIR}/modules_statuses.json" \
             "${APP_DIR}/.env" \
-            "${update_tmpdir}/" || die "Failed to preserve application data before update."
+            "${update_tmpdir}/" 2>/dev/null || true
     fi
 
     (
@@ -233,7 +300,7 @@ app_prepare_dir(){
             "${update_tmpdir}/storage" \
             "${update_tmpdir}/public" \
             "${update_tmpdir}/Modules" \
-            "${APP_DIR}/" || die "Failed to restore application data."
+            "${APP_DIR}/" 2>/dev/null || true
         mv -- "${update_tmpdir}/modules_statuses.json" "${APP_DIR}/modules_statuses.json.old" 2>/dev/null || true
         if [[ -d "${update_tmpdir}/Portals" ]]; then
             mkdir -p "${APP_DIR}/resources/js/pages/Portal"
@@ -245,7 +312,7 @@ app_prepare_dir(){
 }
 
 app_restore_files(){
-    mv -- "${update_tmpdir}/.env" "${APP_DIR}/.env"
+    rsync -aI --remove-source-files --ignore-missing-args "${update_tmpdir}/.env" "${APP_DIR}/" 2>/dev/null || true
     rsync -aI --remove-source-files --ignore-missing-args "${update_tmpdir}/favicon/" "${APP_DIR}/public/" 2>/dev/null || true
     if [[ "$css_save_methode" == "fallback" ]]; then
         run "Restoring dashboard theme (Methode: fallback)" bash -lc "rsync -aI --remove-source-files --ignore-missing-args '${update_tmpdir}/css/' '${APP_DIR}/resources/css/' 2>/dev/null || true"
@@ -275,6 +342,27 @@ app_merge_json(){
     mv -- "${merged}.tmp" "$merged"
     rm -f "$old" "$new"
     section "Merged to ${merged}"
+}
+
+load_env_into_array() {
+    local file="$1"
+    local -n arr_ref="$2"
+
+    [[ -f "$file" ]] || return 0
+    while IFS='=' read -r key value; do
+        [[ -z "$key" || "$key" =~ ^[[:space:]]*# ]] && continue
+        key=$(echo "$key" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        value=$(echo "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+
+        if [[ "${value}" =~ ^\"(.*)\"$ ]]; then
+            value="${BASH_REMATCH[1]}"
+        elif [[ "${value}" =~ ^\'(.*)\'$ ]]; then
+            value="${BASH_REMATCH[1]}"
+        fi
+
+        value=$(echo "${value}" | sed -e 's/\\\\/\\/g' -e 's/\\"/"/g')
+        arr_ref["$key"]="$value"
+    done < "$file"
 }
 
 no_apache(){
@@ -326,170 +414,130 @@ no_apache(){
     fi
 }
 
-open_terminal(){
-    if ! { command exec 3<>/dev/tty; } 2>/dev/null || [[ ! -t 3 ]]; then
-        printf '%s\n' 'Etkileşimli terminal bulunamadı. SSH ile bağlanırken -t kullanın veya --non-interactive seçeneklerini belirtin.' >&2
-        exit 1
-    fi
-}
-
-cancel_install(){
-    printf '\nİşlem iptal edildi.\n' >&3
-    exit 0
-}
-
-prompt_value(){
-    local field="$1" label="$2" fallback="${3-}" mode="${4-}" answer
-    local -a options=(-r -u 3)
-    [[ "$mode" == hidden ]] && options+=(-s)
-    printf '%s' "$label" >&3
-    [[ -z "$fallback" ]] || printf ' [%s]' "$fallback" >&3
-    printf ' > ' >&3
-    if ! IFS= read "${options[@]}" answer; then
-        printf '\nTerminal girişi kapandı. İşlem durduruldu.\n' >&3
-        exit 1
-    fi
-    [[ "$mode" != hidden ]] || printf '\n' >&3
-    answer="${answer%$'\r'}"
-    printf -v "$field" '%s' "${answer:-$fallback}"
-}
-
-choose_number(){
-    local field_name="$1" heading="$2" default_number="$3" choice_num item i=1
-    shift 3
-    printf '\n%s\n' "$heading" >&3
-    for item in "$@"; do
-        printf '  %d) %s\n' "$i" "$item" >&3
-        i=$((i + 1))
-    done
-    printf '  0) Çıkış\n' >&3
-    while :; do
-        prompt_value choice_num "Seçiminiz" "$default_number"
-        [[ "$choice_num" != 0 ]] || cancel_install
-        if [[ "$choice_num" =~ ^[1-9]$ ]] && (( choice_num <= $# )); then
-            printf -v "$field_name" '%s' "$choice_num"
-            return 0
-        fi
-        printf 'Lütfen 0 ile %d arasında bir sayı girin.\n' "$#" >&3
-    done
-}
-
-confirm_action(){
-    local decision
-    choose_number decision "$1" 2 "Evet, devam et" "Hayır, iptal et"
-    [[ "$decision" == 1 ]] || cancel_install
-}
-
+# ---------------- Menus ----------------
 main_menu(){
-    local selected
-    choose_number selected "$TITLE" "" "Yeni kurulum" "Mevcut kurulumu güncelle" "Spartan'ı kaldır"
-    case "$selected" in
-        1) CHOICE=install ;;
-        2) CHOICE=update ;;
-        3) CHOICE=uninstall ;;
-    esac
-}
-
-valid_host(){
-    [[ ${#1} -le 253 && "$1" =~ ^[[:alnum:]]([[:alnum:]-]*[[:alnum:]])?(\.[[:alnum:]]([[:alnum:]-]*[[:alnum:]])?)*$ ]]
+    CHOICE="$(menu_select "Welcome to the Spartan installer. Choose an option:" \
+        "install|Install Spartan" \
+        "update|Update Spartan" \
+        "uninstall|Delete Spartan")" || { echo "Operation cancelled."; exit 0; }
 }
 
 ask_domain(){
-    while ! valid_host "$DOMAIN"; do
-        if [[ "$NONINTERACTIVE" == 1 ]]; then
-            die "Geçersiz alan adı."
-        fi
-        [[ -z "$DOMAIN" ]] || printf 'Yalnızca alan adını girin. Örnek: panel.example.com\n' >&3
-        prompt_value DOMAIN "Alan adı (ör. panel.example.com)"
-    done
-    CERT_DIR="/etc/letsencrypt/live/$DOMAIN"
+    if [[ -z "$DOMAIN" ]]; then
+        while :; do
+            DOMAIN="$(prompt_input "Enter your primary domain (e.g. example.com). This will be used for vHost, APP_URL and SSL." "")" || exit 1
+            [[ -n "$DOMAIN" ]] && break
+            echo "Domain is required." >&2
+        done
+    else
+        echo "Skipping domain prompt, using provided domain."
+    fi
+    CERT_DIR="/etc/letsencrypt/live/${DOMAIN}"
+    section "Domain set to: ${DOMAIN}"
 }
 
 ask_app_dir(){
-    if [[ "$NONINTERACTIVE" == 0 && "$USED_APP_DIR" == 0 ]]; then
-        prompt_value APP_DIR "Spartan dizini" "$APP_DIR"
+    local default_dir="$APP_DIR"
+    if [[ "$ASSUME_YES" == 1 ]]; then
+        echo "Assuming yes, using default dir."
+    else
+        if [[ "$NONINTERACTIVE" == 0 && "$APP_DIR" == "$APP_DEFAULT_DIR" && "$USED_APP_DIR" == 0 ]]; then
+            APP_DIR="$(prompt_input "Application directory (DocumentRoot = APP_DIR/public)" "$default_dir")" || exit 1
+        else
+            echo "Skipping app dir prompt, using provided app dir."
+        fi
     fi
-    validate_app_dir
+    section "APP_DIR set to: ${APP_DIR}"
+}
+
+ask_update_app_dir(){
+    local default_dir="$APP_DIR"
+    APP_DIR="$(prompt_input "Please provide the path to the application directory (where Spartan is installed)" "$default_dir")" || exit 1
+    section "APP_DIR set to: ${APP_DIR}"
+}
+
+choose_webserver(){
+    if [[ -z "${WEB:-}" ]]; then
+        WEB="$(menu_select "Select your web server" \
+            "nginx|Nginx (recommended)" \
+            "apache|Apache (not supported)")" || exit 1
+    else
+        echo "Skipping webserver prompt, using provided webserver."
+    fi
+    [[ "$WEB" == "apache" ]] && exit 1
+    section "Web server: ${WEB}"
 }
 
 choose_db_engine(){
-    local selected
-    if [[ -z "$DB_ENGINE" ]]; then
-        choose_number selected "Veritabanı sunucusu" 1 "MariaDB" "MySQL"
-        case "$selected" in
-            1) DB_ENGINE=mariadb ;;
-            2) DB_ENGINE=mysql ;;
-        esac
+    if [[ -z "${DB_ENGINE:-}" ]]; then
+        DB_ENGINE="$(menu_select "Choose database server" \
+            "mariadb|MariaDB Server" \
+            "mysql|MySQL Server")" || exit 1
+    else
+        echo "Skipping database type prompt, using provided database type."
     fi
+    section "DB engine: ${DB_ENGINE}"
 }
 
-choose_ssl(){
-    local selected
-    if [[ -z "$certbot_choice" ]]; then
-        choose_number selected "SSL ayarı" 1 "Let's Encrypt ile HTTPS kur" "Şimdilik HTTP kullan" "Kendinden imzalı sertifika oluştur"
-        case "$selected" in
-            1) certbot_choice=install ;;
-            2) certbot_choice=later ;;
-            3) certbot_choice=assume ;;
-        esac
-    fi
-}
-
+# ---------------- DB Wizard ----------------
 DB_HOST="127.0.0.1"; DB_PORT="3306"; DB_NAME="dezerx"; DB_USER="dezer"; DB_PASS=""
 db_collect(){
-    local repeated
-    [[ "$NONINTERACTIVE" == 0 ]] || return 0
-    printf '\nEnter ile köşeli parantezdeki değeri kullanabilirsiniz.\n' >&3
-    while :; do
-        prompt_value DB_HOST "Veritabanı adresi" "127.0.0.1"
-        if valid_host "$DB_HOST" || [[ "$DB_HOST" =~ ^[[:xdigit:]:]+:[[:xdigit:]:]+$ ]]; then break; fi
-        printf 'Geçerli bir sunucu adı veya IP adresi girin.\n' >&3
-    done
-    while :; do
-        prompt_value DB_PORT "Bağlantı noktası" "3306"
-        if [[ "$DB_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( DB_PORT <= 65535 )); then break; fi
-        printf '1 ile 65535 arasında bir sayı girin.\n' >&3
-    done
-    while :; do
-        prompt_value DB_NAME "Veritabanı adı" "dezerx"
-        [[ "$DB_NAME" =~ ^[a-zA-Z0-9_-]+$ ]] && break
-        printf 'Harf, rakam, tire veya alt çizgi kullanın.\n' >&3
-    done
-    while :; do
-        prompt_value DB_USER "Veritabanı kullanıcısı" "dezer"
-        [[ "$DB_USER" =~ ^[a-zA-Z0-9_.-]+$ ]] && break
-        printf 'Harf, rakam, nokta, tire veya alt çizgi kullanın.\n' >&3
-    done
-    while :; do
-        prompt_value DB_PASS "Veritabanı parolası (otomatik oluşturmak için Enter)" "" hidden
-        [[ -n "$DB_PASS" ]] || break
-        prompt_value repeated "Parolayı tekrar girin" "" hidden
-        [[ "$DB_PASS" == "$repeated" ]] && break
-        printf 'Parolalar eşleşmiyor. Tekrar deneyin.\n' >&3
-    done
+    if [[ "$ASSUME_YES" == 0 ]]; then
+        DB_HOST="$(prompt_input "Database Host" "${DB_HOST}")" || exit 1
+        DB_PORT="$(prompt_input "Database Port" "${DB_PORT}")" || exit 1
+        DB_NAME="$(prompt_input "Database Name" "${DB_NAME}")" || exit 1
+        DB_USER="$(prompt_input "Database User" "${DB_USER}")" || exit 1
+    else
+        echo "Assuming yes, using default settings for database setup"
+    fi
+
+    if [[ "$ASSUME_YES" == 1 ]]; then
+        if [[ -z "$DB_PASS" ]]; then
+            DB_PASS=$(openssl rand -hex 16)
+            echo "Automatically generated a password for the database: ${DB_PASS}"
+        fi
+    else
+        while :; do
+            DB_PASS="$(prompt_password "Database Password (leave empty to auto-generate)")" || exit 1
+            if [[ -z "$DB_PASS" ]]; then
+                DB_PASS=$(openssl rand -hex 16)
+                echo "No password entered, a secure password was generated for you: ${DB_PASS}"
+                echo "Save it somewhere safe (it will be written to the .env file)."
+                break
+            fi
+
+            local DB_PASS2
+            DB_PASS2="$(prompt_password "Confirm Password")" || exit 1
+            if [[ "$DB_PASS" == "$DB_PASS2" ]]; then
+                break
+            fi
+            echo "Passwords do not match. Please try again." >&2
+        done
+    fi
+
+    if [[ "$ASSUME_YES" == 0 ]]; then
+        echo "Database configuration:" >&2
+        echo "  Host: ${DB_HOST}" >&2
+        echo "  Port: ${DB_PORT}" >&2
+        echo "  Name: ${DB_NAME}" >&2
+        echo "  User: ${DB_USER}" >&2
+        confirm_yes "Proceed to create database and user?" || exit 1
+        section "DB config confirmed: ${DB_USER}@${DB_HOST}:${DB_PORT}/${DB_NAME}"
+    else
+        section "DB config: ${DB_USER}@${DB_HOST}:${DB_PORT}/${DB_NAME}"
+    fi
 }
 
 mysql_exec(){
-    local SQL="$1" ROOTPW
-    if mysql --protocol=socket -uroot -e "SELECT 1;" >/dev/null 2>&1; then
-        mysql --protocol=socket -uroot <<< "$SQL"
-    elif mysql -uroot -e "SELECT 1;" >/dev/null 2>&1; then
-        mysql -uroot <<< "$SQL"
-    else
-        if [[ "$NONINTERACTIVE" == 1 ]]; then
-            printf 'Veritabanı yöneticisi için parolasız yerel oturum açılamadı.\n' >&2
-            return 1
-        fi
-        prompt_value ROOTPW "MySQL/MariaDB root parolası" "" hidden
-        MYSQL_PWD="$ROOTPW" mysql -uroot <<< "$SQL"
-    fi
+    local SQL="$1"
+    if mysql --protocol=socket -uroot -e "SELECT 1;" >/dev/null 2>&1; then mysql --protocol=socket -uroot -e "$SQL"; return $?; fi
+    if mysql -uroot -e "SELECT 1;" >/dev/null 2>&1; then mysql -uroot -e "$SQL"; return $?; fi
+    local ROOTPW
+    ROOTPW="$(prompt_password "Enter MySQL/MariaDB root password")" || return 1
+    mysql -uroot -p"${ROOTPW}" -e "$SQL"
 }
 
 db_create(){
-    if [[ -z "$DB_PASS" ]]; then
-        DB_PASS=$(openssl rand -hex 16)
-        echo "Otomatik oluşturulan veritabanı parolası .env dosyasına kaydedilecek."
-    fi
     local SQL_PASS="${DB_PASS//\\/\\\\}"
     SQL_PASS="${SQL_PASS//\'/\\\'}"
     local SQL="
@@ -500,6 +548,8 @@ db_create(){
     section "Create database & user"
     mysql_exec "$SQL" || die "Failed to create database/user. Check root access."
 }
+
+# ---------------- Package Ops ----------------
 
 enable_php_repo_and_update(){
     case "$DISTRO_ID" in
@@ -597,7 +647,7 @@ install_webserver(){
     if [[ "$WEB" == "nginx" ]]; then
         case "$DISTRO_ID" in
             debian|ubuntu)
-                run "Adding nginx signing key" bash -o pipefail -c 'curl -fsSL https://nginx.org/keys/nginx_signing.key | gpg --dearmor > /usr/share/keyrings/nginx-archive-keyring.gpg' 
+                run "Adding nginx signing key" curl -SL https://nginx.org/keys/nginx_signing.key | gpg --dearmor | tee /usr/share/keyrings/nginx-archive-keyring.gpg >/dev/null
                 run "Using nginx mainline packages as default" bash -lc "cat > '/etc/apt/sources.list.d/nginx.list' <<'EOF'
 deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] http://nginx.org/packages/mainline/${DISTRO_ID} $(lsb_release -cs) nginx
 EOF"
@@ -616,12 +666,12 @@ EOF"
                 pm_install nginx
             ;;
             centos|rhel|almalinux|rocky)
-                run "Installing yum-utils" yum -y install yum-utils
+                run "Installing yum-utils" yum install yum-utils
                 
                 run "Creating /etc/yum.repos.d/nginx.repo" bash -lc " cat > '/etc/yum.repos.d/nginx.repo' <<'EOF'
 [nginx-stable]
 name=nginx stable repo
-baseurl=http://nginx.org/packages/centos/\$releasever/\$basearch/
+baseurl=http://nginx.org/packages/centos/$releasever/$basearch/
 gpgcheck=1
 enabled=1
 gpgkey=https://nginx.org/keys/nginx_signing.key
@@ -629,14 +679,14 @@ module_hotfixes=true
 
 [nginx-mainline]
 name=nginx mainline repo
-baseurl=http://nginx.org/packages/mainline/centos/\$releasever/\$basearch/
+baseurl=http://nginx.org/packages/mainline/centos/$releasever/$basearch/
 gpgcheck=1
 enabled=0
 gpgkey=https://nginx.org/keys/nginx_signing.key
 module_hotfixes=true
 EOF"
                 run "Enabling nginx mainline packages" yum-config-manager --enable nginx-mainline
-                run "Installing nginx" yum -y install nginx
+                run "installing nginx" sudo yum install nginx
             ;;
         esac
         run "Starting nginx" systemctl start nginx || true
@@ -686,6 +736,7 @@ install_composer(){
         return 0
     fi
     
+    # Fallback to the installer
     local temp_installer
     temp_installer="$(mktemp)"
     
@@ -703,86 +754,54 @@ install_composer(){
     return 1
 }
 
-cleanup_release(){
-    if [[ -n "$RELEASE_DIR" && -d "$RELEASE_DIR" ]]; then
-        rm -rf -- "$RELEASE_DIR"
-    fi
-    RELEASE_DIR=""
-}
+# ---------------- Project Download ----------------
+download_and_extract(){
+    local TMPDIR ARCHIVE EXTRACT SRC TOP_COUNT
 
-stage_release(){
-    local archive
-    RELEASE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/spartan-release.XXXXXXXX")
-    trap cleanup_release EXIT
-    archive="$RELEASE_DIR/spartan.zip"
+    TMPDIR="$(mktemp -d)"
+    ARCHIVE="${TMPDIR}/spartan.zip"
 
-    if [[ -n "$ARCHIVE_FILE" ]]; then
-        [[ -f "$ARCHIVE_FILE" && -r "$ARCHIVE_FILE" ]] || die "Cannot open local ZIP: $ARCHIVE_FILE"
-        section "Using local Spartan ZIP: $ARCHIVE_FILE"
-        cp -- "$ARCHIVE_FILE" "$archive"
-    else
-        section "Downloading Spartan from $SPARTAN_URL"
-        curl -q --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
-            --connect-timeout 15 --max-time 300 --retry 2 --output "$archive" "$SPARTAN_URL" ||
-            die "Download failed. Confirm the GitHub file is publicly readable or use --archive /path/to/spartan.zip."
+    section "Download Spartan project archive"
+    if ! run "Download Spartan project package" curl -fL "$PACKAGE_URL" -o "$ARCHIVE"; then
+        rm -rf "$TMPDIR"
+        error "Failed to download project archive from ${PACKAGE_URL}."
+        return 1
     fi
 
-    section "Validating and extracting the Spartan ZIP"
-    python3 -I - "$archive" "$RELEASE_DIR/app" <<'PYTHON'
-import json
-from pathlib import Path
-import stat
-import sys
-import zipfile
+    if ! unzip -tq "$ARCHIVE" >/dev/null 2>&1; then
+        rm -rf "$TMPDIR"
+        error "Downloaded file is not a valid zip archive."
+        return 1
+    fi
 
-archive, dest = map(Path, sys.argv[1:])
-try:
-    with zipfile.ZipFile(archive) as z:
-        names = set()
-        for item in z.infolist():
-            name = item.filename
-            parts = name.rstrip("/").split("/")
-            kind = stat.S_IFMT(item.external_attr >> 16)
-            if ("\\" in name or ":" in name or any(p in ("", ".", "..") for p in parts)
-                    or kind not in (0, stat.S_IFREG, stat.S_IFDIR)
-                    or item.flag_bits & 1 or name in names):
-                raise ValueError("Invalid archive entry: " + repr(name))
-            names.add(name)
+    EXTRACT="${TMPDIR}/extract"
+    mkdir -p "$EXTRACT"
+    run "Extract application archive (zip)" unzip -q "$ARCHIVE" -d "$EXTRACT"
 
-        roots = {n.split("/", 1)[0] for n in names}
-        prefix = next(iter(roots)) + "/" if len(roots) == 1 else ""
-        required = ("artisan", "composer.json", "bootstrap/app.php", "public/index.php",
-                    ".env.example", "package.json", "modules_statuses.json")
-        for name in required:
-            if prefix + name not in names:
-                raise ValueError("Missing Spartan file: " + name)
-        if prefix + ".env" in names:
-            raise ValueError("The release ZIP must not contain a configured .env file.")
-        for name in ("composer.json", "package.json", "modules_statuses.json"):
-            if not isinstance(json.loads(z.read(prefix + name)), dict):
-                raise ValueError("Invalid JSON object: " + name)
+    SRC="$EXTRACT"
+    TOP_COUNT="$(find "$EXTRACT" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
+    if [[ "$TOP_COUNT" -eq 1 ]]; then
+        SRC="$(find "$EXTRACT" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+    fi
 
-        z.extractall(dest.parent / "unpacked")
-        (dest.parent / "unpacked" / prefix).rename(dest)
-except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
-    sys.exit("Invalid Spartan ZIP: " + str(exc))
-PYTHON
-    section "Spartan ZIP verified"
-}
-
-deploy_release(){
-    [[ -f "$RELEASE_DIR/app/artisan" && -f "$RELEASE_DIR/app/composer.json" ]] ||
-        die "No verified release is available."
     app_prepare_dir
-    section "Sync application to $APP_DIR"
-    rsync -aI -- "$RELEASE_DIR/app/" "$APP_DIR/"
-    if [[ "$CHOICE" == "update" ]]; then
+
+    section "Sync application to ${APP_DIR}"
+    rsync -aI --remove-source-files --ignore-missing-args "$SRC"/ "${APP_DIR}/"
+
+    if [[ $CHOICE == "update" ]]; then
         app_restore_files
+    elif [[ -d "${update_tmpdir:-}" ]]; then
+        rmdir -- "${update_tmpdir}" 2>/dev/null || true
     fi
-    cleanup_release
-    echo "App synced to $APP_DIR"
+
+    rm -rf "$TMPDIR"
+
+    [[ -f "${APP_DIR}/composer.json" ]] || { error "composer.json missing after extraction; invalid package?"; exit 1; }
+    echo "App synced to ${APP_DIR}"
 }
 
+# ---------------- PHP-FPM helpers ----------------
 find_php_fpm_service(){ systemctl list-unit-files --type=service | awk '/php.*-fpm\.service/ {print $1}' | sort -r | head -n1; }
 php_minor(){ php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || echo "${PHP_VER}"; }
 start_php_fpm(){
@@ -842,6 +861,62 @@ php_find_fpm_conf_dir(){
     return 1
 }
 
+# ---------------- ionCube ----------------
+
+prepare_ioncube(){
+    local PHPV ARCH URL TMP TAR SO DST CUR_VER NEW_VER INI
+    PHPV="$(php_minor)"
+
+    case "$(uname -m)" in
+        x86_64) ARCH="x86-64" ;;
+        aarch64|arm64) ARCH="aarch64" ;;
+        *) die "ionCube: unsupported architecture $(uname -m)" ;;
+    esac
+
+    URL="https://downloads.ioncube.com/loader_downloads/ioncube_loaders_lin_${ARCH}.tar.gz"
+    TMP="$(mktemp -d)"
+    TAR="$TMP/ioncube.tar.gz"
+    trap 'rm -rf "${TMP:-}"' RETURN
+
+    run "Download IonCube" curl -fsSL "$URL" -o "$TAR"
+    if [[ -f "$TAR" ]]; then
+        run "Extrat IonCube" tar -xzf "$TAR" -C "$TMP"
+    else
+        die "Archive of IonCube loader for PHP ${PHPV} not found."
+    fi
+
+    SO="$TMP/ioncube/ioncube_loader_lin_${PHPV}.so"
+    [[ -f "$SO" ]] || die "IonCube loader for PHP ${PHPV} not found in extracted archive."
+
+    NEW_VER="$(php -n -d "zend_extension=$SO" -r 'echo function_exists("ioncube_loader_version")?ioncube_loader_version():"0";' 2>/dev/null || true)"
+    CUR_VER="$(php -r 'echo function_exists("ioncube_loader_version")?ioncube_loader_version():"0";' 2>/dev/null || true)"
+    DST="${IONCUBE_DIR}/ioncube_loader_lin_${PHPV}.so"
+
+    [[ ! -d $IONCUBE_DIR ]] && run "Ensuring ionCube dir exists" bash -lc "install -d '$IONCUBE_DIR'"
+
+    if [[ "$(printf '%s\n' "$CUR_VER" "$NEW_VER" | sort -V | tail -n1)" != "$CUR_VER" ]]; then
+        echo "Updating IonCube loader from $CUR_VER -> $NEW_VER"
+        run "Uninstalling all old INI files" bash -lc "find /etc/php* -type f -name '*ioncube*.ini' -exec rm -f {} +"
+        run "Uninstalling all old IonCube loader" bash -lc "rm -f /usr/local/ioncube/ioncube_loader_lin_*.so"
+        run "Installing IonCube ${NEW_VER}" bash -lc "install -m 0644 '$SO' '$DST'"
+    else
+        run "Installing ionCube ${NEW_VER}" bash -lc "install -m 0644 '$SO' '$DST'"
+    fi
+
+
+    INI="zend_extension=/usr/local/ioncube/ioncube_loader_lin_${PHPV}.so"
+    if [[ -d "/etc/php/${PHPV}/cli/conf.d" ]]; then
+        run "Write ionCube ini (CLI)" bash -lc "echo '$INI' > /etc/php/${PHPV}/cli/conf.d/00-ioncube.ini"
+        [[ -d "/etc/php/${PHPV}/fpm/conf.d" ]] && run "Write ionCube ini (FPM)" bash -lc "echo '$INI' > /etc/php/${PHPV}/fpm/conf.d/00-ioncube.ini"
+        [[ -d "/etc/php/${PHPV}/apache2/conf.d" ]] && run "Write ionCube ini (Apache)" bash -lc "echo '$INI' > /etc/php/${PHPV}/apache2/conf.d/00-ioncube.ini"
+    elif [[ -d "/etc/php.d" ]]; then
+        run "Write ionCube ini (/etc/php.d)" bash -lc "echo '$INI' > /etc/php.d/00-ioncube.ini"
+    fi
+
+    restart_php_fpm
+}
+
+# ---------------- NGINX layout & config ----------------
 nginx_layout_detect(){
     NGINX_AVAIL="/etc/nginx/sites-available"
     NGINX_ENABLED="/etc/nginx/sites-enabled"
@@ -992,6 +1067,7 @@ EOF"
     run "Restart nginx" systemctl restart nginx || true
 }
 
+# ---------------- APP bootstrap (.env, composer, npm, artisan) ----------------
 detect_web_user_group(){
     local user="" group="" proc_user pid candidates conf_file detection_method=""
     APP_USER="$APP_USER_DEFAULT"; APP_GROUP="$APP_GROUP_DEFAULT"
@@ -1029,6 +1105,7 @@ detect_web_user_group(){
         candidates=(apache2 httpd apache)
     fi
     
+    # Get user from pid using systemctl and group using id
     if [[ -z "${user}" || -z "${group}" ]]; then
         if command -v systemctl >/dev/null 2>&1; then
             for svc in "${candidates[@]}"; do
@@ -1059,6 +1136,7 @@ detect_web_user_group(){
         fi
     fi
 
+    # Fallback to id if systemctl isn't active/installed
     if [[ -z "${user}" || -z "${group}" ]]; then
         for u in "${candidates[@]}"; do
             if id "$u" >/dev/null 2>&1; then
@@ -1070,6 +1148,7 @@ detect_web_user_group(){
         done
     fi
     
+    # Last fallback to the defaults
     if [[ -z "${user}" || -z "${group}" ]]; then
         user="$APP_USER_DEFAULT"
         group="$APP_GROUP_DEFAULT"
@@ -1154,8 +1233,16 @@ env_write_value(){
 }
 
 app_env_setup(){
+    APP_KEY=${APP_KEY:-}
     if [[ ! -f "${APP_DIR}/.env" && -f "${APP_DIR}/.env.example" ]]; then
         run "Copy .env.example -> .env" cp "${APP_DIR}/.env.example" "${APP_DIR}/.env"
+        
+        local envfile="${APP_DIR}/.env"
+        local lines=0
+        lines=$(wc -l < "${envfile}" 2>/dev/null || echo 0)
+        if (( lines > 4 )); then
+            run "Removing the last 4 lines of the .env" bash -lc "head -n -4 '${envfile}' > '${envfile}.tmp' && mv -f '${envfile}.tmp' '${envfile}'"
+        fi
     elif [[ ! -f "${APP_DIR}/.env" ]]; then
         run "Create empty .env" touch "${APP_DIR}/.env"
     fi
@@ -1214,7 +1301,6 @@ app_restore_steps(){
 apply_permissions(){
     run "Set ownership to ${APP_USER}:${APP_GROUP}" chown -R "${APP_USER}:${APP_GROUP}" "${APP_DIR}"
     run "Set permissions 755" chmod -R 755 "${APP_DIR}"
-    run "Restrict .env access" chmod 640 "${APP_DIR}/.env"
     [[ -d "${APP_DIR}/storage" ]] && run "storage perms" chmod -R ug+rwX "${APP_DIR}/storage" || true
     [[ -d "${APP_DIR}/bootstrap/cache" ]] && run "bootstrap/cache perms" chmod -R ug+rwX "${APP_DIR}/bootstrap/cache" || true
 }
@@ -1283,6 +1369,8 @@ EOF"
     run "Enable & start dezerx.service" bash -lc "systemctl daemon-reload && systemctl enable dezerx.service && systemctl restart dezerx.service || true"
 }
 
+# ---------------- Certbot ----------------
+
 install_certbot_pkgs(){
     case "$DISTRO_ID" in
         debian|ubuntu)
@@ -1331,6 +1419,7 @@ create_self_signed_certs(){
     fi
 }
 
+# ---- HTTPS flip after certbot ----
 flip_app_url_to_https(){
     if [[ -f "${APP_DIR}/.env" ]]; then
         section "Flip APP_URL to https://${DOMAIN}"
@@ -1342,6 +1431,7 @@ flip_app_url_to_https(){
     fi
 }
 
+# Backup/Restore logic for updates
 app_maintenance_on(){
     if [[ -f "${APP_DIR}/artisan" ]]; then
         run "artisan down (maintenance mode)" bash -lc "cd '${APP_DIR}' && php artisan down || true"
@@ -1351,6 +1441,48 @@ app_maintenance_on(){
 app_maintenance_off(){
     if [[ -f "${APP_DIR}/artisan" ]]; then
         run "artisan up (end maintenance mode)" bash -lc "cd '${APP_DIR}' && php artisan up || true"
+    fi
+}
+
+create_ioncube_backup() {
+    local listf backup_path="${BACKUP_DIR}/spartan_ioncube_backup_$(date +%Y%m%d%H%M%S)"
+    IONCUBE_BACKUP_FILE="${backup_path}.tar.gz"
+
+    section "Creating backup of ${IONCUBE_DIR} at ${IONCUBE_BACKUP_FILE}"
+
+    listf="${BACKUP_DIR}/ioncube_filelist.txt"
+    : > "$listf"
+    if [[ -d "$IONCUBE_DIR" ]]; then
+        printf '%s\n' "$IONCUBE_DIR" >> "$listf"
+        find "$IONCUBE_DIR" -maxdepth 1 -type f -name 'ioncube_loader_lin_*.so' -print >> "$listf"
+    fi
+
+    if [[ -s "$listf" ]]; then
+        sed 's#^/##' "$listf" | tar -czf "$IONCUBE_BACKUP_FILE" -C / -T - || die "Failed to create ioncube backup." 
+        echo "Backup created at: $IONCUBE_BACKUP_FILE" | tee -a "$LOG"
+        rm -f "$listf"
+    else
+        echo "Nothing to back up in ${IONCUBE_DIR}." | tee -a "$LOG"
+    fi
+}
+
+create_php_backup() {
+    local listf backup_path="${BACKUP_DIR}/spartan_php_backup_$(date +%Y%m%d%H%M%S)"
+    PHP_BACKUP_FILE="${backup_path}.tar.gz"
+
+    section "Creating backup of PHP at ${PHP_BACKUP_FILE}"
+
+    listf="${BACKUP_DIR}/php_filelist.txt"
+    : > "$listf"
+
+    find /etc/php* -type f -name '*ioncube*.ini' -print 2>/dev/null >> "$listf" || true
+
+    if [[ -s "$listf" ]]; then
+        sed 's#^/##' "$listf" | tar -czf "$PHP_BACKUP_FILE" -C / -T - || die "Failed to create php backup."
+        echo "Backup created at: $PHP_BACKUP_FILE" | tee -a "$LOG"
+        rm -f "$listf"
+    else
+        echo "Nothing to back up in /etc/php*." | tee -a "$LOG"
     fi
 }
 
@@ -1386,10 +1518,33 @@ create_db_backup() {
 }
 
 create_backups(){
-    BACKUP_DIR=$(mktemp -d /tmp/spartan-backup.XXXXXXXX)
+    mkdir -p "$BACKUP_DIR"
     create_app_backup
     create_db_backup
+    create_php_backup
+    create_ioncube_backup
 }
+
+restore_ioncube_backup() {
+    if [[ -n "${IONCUBE_BACKUP_FILE:-}" && -f "$IONCUBE_BACKUP_FILE" ]]; then
+        section "Restoring IonCube from ${IONCUBE_BACKUP_FILE}"
+        tar -xzf "$IONCUBE_BACKUP_FILE" -C / || die "Failed to restore IonCube backup."
+        echo "IonCube backup restored." | tee -a "$LOG"
+    else
+        echo "No IonCube backup file to restore."
+    fi
+}
+
+restore_php_backup() {
+    if [[ -n "${PHP_BACKUP_FILE:-}" && -f "$PHP_BACKUP_FILE" ]]; then
+        section "Restoring IonCube from ${PHP_BACKUP_FILE}"
+        tar -xzf "$PHP_BACKUP_FILE" -C / || die "Failed to restore PHP backup."
+        echo "PHP backup restored" | tee -a "$LOG"
+    else
+        echo "No PHP backup file to restore." | tee -a "$LOG"
+    fi
+}
+
 restore_app_backup() {
     if [[ -n "${APP_BACKUP_FILE}" && -f "$APP_BACKUP_FILE" ]]; then
         section "Restoring backup from ${APP_BACKUP_FILE}"
@@ -1420,10 +1575,23 @@ restore_backups() {
     section "Something went wrong! restoring backups..."
     restore_app_backup
     restore_db_backup
+    restore_php_backup
+    restore_ioncube_backup
     app_restore_steps
     apply_permissions
     app_maintenance_off
     die "Backups restored!"
+}
+
+app_get_dir() {
+    if [[ ! -d "${APP_DIR}" || -z "$(ls -A -- "$APP_DIR" 2>/dev/null)" ]]; then
+        if [[ "$NONINTERACTIVE" == 0 ]]; then
+            ask_update_app_dir
+        else
+            echo "APP directory doesn't exist or is empty."
+            exit 1
+        fi
+    fi
 }
 
 app_find_web(){
@@ -1486,26 +1654,42 @@ app_get_var() {
 
         section "Loaded values from .env: Domain=${DOMAIN}, DB Engine=${DB_ENGINE}, Web Server=${WEB}"
     else
-        die "Missing .env file for the existing installation."
+        section "No .env file found. Default values will be used."
     fi
 }
 
 merge_env() {
-    local old_file="$APP_DIR/.env" tmpl_file="$APP_DIR/.env.example" merged_tmp
-    merged_tmp=$(mktemp "$APP_DIR/.env.merged.XXXXXX")
-    section "Preserving .env and adding missing application defaults"
-    awk -F= '
-        NR == FNR {
-            print
-            key = $1
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-            seen[key] = 1
-            next
-        }
-        /^[A-Za-z_][A-Za-z0-9_]*=/ && !($1 in seen) { print }
-    ' "$old_file" "$tmpl_file" > "$merged_tmp"
-    mv -f -- "$merged_tmp" "$old_file"
+    local old_file="${APP_DIR}/.env"
+    local tmpl_file="${APP_DIR}/.env.example"
+    local merged_tmp=$(mktemp "${APP_DIR}/.env.merged.XXXXXX")
+
+    declare -A OLD_ENV NEW_ENV MERGED_ENV
+
+    load_env_into_array "$old_file" OLD_ENV
+    load_env_into_array "$tmpl_file" NEW_ENV
+
+    section "Merging .env"
+
+    while IFS='=' read -r key _; do
+        [[ -z "$key" || "$key" =~ ^[[:space:]]*# ]] && continue
+        key=$(echo "$key" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        if [[ -n "${OLD_ENV[$key]+_}" ]]; then
+            MERGED_ENV["$key"]="${OLD_ENV[$key]}"
+        else
+            MERGED_ENV["$key"]="${NEW_ENV[$key]}"
+        fi
+    done < "$tmpl_file"
+
+    {
+        for key in $(printf '%s\n' "${!MERGED_ENV[@]}" | LC_ALL=C sort); do
+            env_write_value "$key" "${MERGED_ENV[$key]}" "$merged_tmp"
+        done
+    }
+
+    mv -f "$merged_tmp" "$old_file"
+    section ".env merged"
 }
+
 app_setup_dir(){
     merge_env
     if [[ -f "${APP_DIR}/modules_statuses.json" ]]; then
@@ -1514,58 +1698,27 @@ app_setup_dir(){
     fi
 }
 
-show_plan(){
-    local ssl_label
-    case "$certbot_choice" in
-        install) ssl_label="Let's Encrypt" ;;
-        later) ssl_label="HTTP" ;;
-        assume) ssl_label="Kendinden imzalı sertifika" ;;
-    esac
-    printf '\nKurulum özeti\n'
-    printf '  Alan adı      %s\n  Dizin         %s\n' "$DOMAIN" "$APP_DIR"
-    printf '  Web sunucusu  %s\n  SSL           %s\n' "$WEB" "$ssl_label"
-    printf '  Veritabanı    %s (%s@%s:%s/%s)\n' "$DB_ENGINE" "$DB_USER" "$DB_HOST" "$DB_PORT" "$DB_NAME"
-    printf '  Kaynak        %s\n' "${ARCHIVE_FILE:-$SPARTAN_URL}"
-    if [[ "$NONINTERACTIVE" == 0 ]]; then
-        confirm_action "Sistem paketleri güncellenecek ve Spartan kurulacak. Devam edilsin mi?"
-    fi
-}
+Summary(){
+    local summary
+    summary=$(cat <<EOF
+Summary:
+Domain: ${DOMAIN}
+App dir: ${APP_DIR}
+Web server: ${WEB}
+Database engine: ${DB_ENGINE}
 
-collect_options(){
-    if [[ "$NONINTERACTIVE" == 0 ]]; then
-        open_terminal
-    fi
-    if [[ -z "$ACTION" ]]; then
-        main_menu
+DB Host: ${DB_HOST}
+DB Port: ${DB_PORT}
+DB Name: ${DB_NAME}
+DB User: ${DB_USER}
+EOF
+)
+    if [[ "$ASSUME_YES" == 0 ]]; then
+        printf '%s\n' "$summary" >&2
+        confirm_yes "Proceed with installation (live output)?" || exit 1
     else
-        CHOICE="$ACTION"
+        printf '\n%s\n\n' "$summary"
     fi
-
-    case "$CHOICE" in
-        install)
-            ask_domain
-            ask_app_dir
-            WEB="${WEB:-nginx}"
-            [[ "$WEB" == nginx ]] || die "Yeni kurulumda yalnızca Nginx destekleniyor."
-            choose_db_engine
-            db_collect
-            choose_ssl
-            show_plan
-            ;;
-        update)
-            ask_app_dir
-            [[ -f "$APP_DIR/.env" ]] || die "Spartan dizininde .env bulunamadı."
-            if [[ "$NONINTERACTIVE" == 0 ]]; then
-                confirm_action "Sistem paketleri ve $APP_DIR içindeki Spartan kurulumu güncellensin mi?"
-            fi
-            ;;
-        uninstall)
-            ask_app_dir
-            printf '\nDizin ve içindeki tüm dosyalar kalıcı olarak silinecek. Veritabanı ve harici yedekler korunacak.\n' >&3
-            confirm_action "$APP_DIR silinsin mi?"
-            ;;
-        test) db_collect ;;
-    esac
 }
 
 verify_webserver(){
@@ -1648,30 +1801,15 @@ parse_args() {
             --app-dir)
                 if [[ -n "${2-}" ]]; then
                     APP_DIR="$2"
-                    USED_APP_DIR=1
                     shift 2
                 else
                     echo "Missing argument for --app-dir" >&2
                     exit 1
                 fi
                 ;;
-            --archive=*)
-                ARCHIVE_FILE="${1#--archive=}"
-                [[ -n "$ARCHIVE_FILE" ]] || die "Missing file for --archive"
-                shift
-                ;;
-            --archive)
-                [[ -n "${2:-}" && "$2" != --* ]] || die "Missing file for --archive"
-                ARCHIVE_FILE="$2"
-                shift 2
-                ;;
-            --check-archive)
-                CHECK_ARCHIVE=1
-                shift
-                ;;
             --domain=*)
                 local domain="${1#--domain=}"
-                if [[ "${domain-}" ]]; then
+                if [[ -n "${domain-}" ]]; then
                     DOMAIN="$domain"
                     shift
                 else
@@ -1756,6 +1894,7 @@ parse_args() {
                 ;;
             --non-interactive)
                 NONINTERACTIVE=1
+                ASSUME_YES=1
                 shift
                 ;;
             -h|--help)
@@ -1763,7 +1902,8 @@ parse_args() {
                 shift
                 ;;
             *)
-                die "Unknown option: ${1%%=*}. See --help."
+                echo "Unknown option: $1" >&2
+                exit 1
                 ;;
         esac
     done
@@ -1809,24 +1949,20 @@ Usage: $0 [OPTIONS]
 
 Options:
     -h, --help                  Show this help message and exit
-    --install                   Install into a new or empty directory
-    --update                    Update an existing installation
+    --install                   Run a fresh installation (interactive)
+    --update                    Update an existing installation (non-interactive)
     --delete, --uninstall       Delete the application directory (no DB removal)
-    --non-interactive           Run without terminal prompts (install or update)
+    --non-interactive           Hide confirmation and configuration prompts
+                                (used for 1 line installs/updates)
 
     --app-dir=PATH              Sets the application directory (DocumentRoot = PATH/public)
                                 You can also use the spaced form:  --app-dir PATH
-
-    --archive PATH              Use a local Spartan ZIP instead of GitHub.
-    --check-archive             Validate the ZIP without installing anything.
-                                Requires Python 3 and, for downloads, curl.
-    Default package: $SPARTAN_URL
 
     --domain=HOSTNAME           Primary domain for the vHost, APP_URL and SSL.
                                 You can also use the spaced form:  --domain HOSTNAME
 
     --webserver=SERVER          Sets the web server to install and configure.
-                                Supported value: nginx
+                                Accepted values:  nginx | apache (apache not supported atm)
                                 You can also use the spaced form:  --webserver SERVER
 
     --db-type=ENGINE            Sets the database engine to install and configure.
@@ -1837,110 +1973,197 @@ Options:
                                 Accepted values:  install | later | assume
                                 You can also use the spaced form:  --ssl-mode MODE
 
-Examples:
-    bash spartan_installer.sh --check-archive
-    sudo bash spartan_installer.sh --install --archive ./spartan.zip
-    sudo bash spartan_installer.sh --update --app-dir /var/www/spartan
+It's also recommended to use quotes in case the script can't find the custom setting, example:
+    --app-dir "/Path To/My spartan/Install/"
 EOF
     exit 0
 }
 
-main(){
-    parse_args "$@"
+# ---------------- Flow ----------------
 
-    [[ "$SHOW_HELP" == 1 ]] && show_help
-    if [[ "$CHECK_ARCHIVE" == 1 ]]; then
-        have python3 || die "Python 3 is required to validate the archive."
-        [[ -n "$ARCHIVE_FILE" ]] || have curl || die "curl is required for downloading."
-        stage_release
-        exit 0
+parse_args "$@"
+
+[[ "$SHOW_HELP" == 1 ]] && show_help
+[[ "$NONINTERACTIVE" == 1 ]] && noninteractive_checks
+
+need_root
+detect_os
+pm_update_upgrade 0
+install_essentials
+
+echo
+hr
+echo -e "Installer version ${SCRIPT_VERSION}"
+hr
+echo
+
+if [[ -z "$ACTION" ]]; then
+    main_menu
+else
+    CHOICE="$ACTION"
+fi
+
+if [[ "$CHOICE" == "install" ]]; then
+    # Installation logic
+    ask_domain
+    ask_app_dir
+    choose_webserver
+    choose_db_engine
+    db_collect
+
+    # A resume
+    Summary
+
+    download_and_extract
+
+    # Now install system stack & app deps
+    install_php_stack
+    install_webserver
+    no_apache
+    install_nodejs_lts
+    install_db_engine
+    db_create
+    install_composer
+    prepare_ioncube
+
+    # App setup & build
+    detect_web_user_group
+    config_php_fpm
+    config_opcache
+    app_env_setup
+    app_install_steps
+    apply_permissions
+    setup_cron
+    setup_systemd_queue
+
+    configure_nginx_http_only
+    if [[ -n "${certbot_choice-}" ]]; then
+        echo "Skipping SSL prompt, using provided ssl mode: ${certbot_choice}."
+    elif [[ "$ASSUME_YES" == 1 ]]; then
+        certbot_choice="install"
+        echo "Assuming certbot/ssl mode as install."
+    else
+        certbot_choice="$(menu_select "Install SSL with Certbot for ${DOMAIN} now?" \
+            "install|Run certbot automatically" \
+            "later|Skip SSL completely" \
+            "assume|Use HTTPS template with self-signed certificates")" || exit 1
     fi
-    [[ "$NONINTERACTIVE" == 1 ]] && noninteractive_checks
 
-    need_root
-    collect_options
+    if [[ "$WEB" == "nginx" ]]; then
+        case "$certbot_choice" in
+            install)
+                install_certbot_pkgs
+                run_certbot_webroot
+                configure_nginx_ssl
+                flip_app_url_to_https
+                ;;
+            later)
+                section "Chose HTTP only."
+                ;;
+            assume)
+                section "Assuming SSL - base config for HTTPS."
+                install_certbot_pkgs
+                create_self_signed_certs
+                configure_nginx_ssl
+                flip_app_url_to_https
+                ;;
+            *)
+                section "Unexpected response - skipping SSL setup."
+                ;;
+        esac
+    else
+        case "$certbot_choice" in
+            install)
+                install_certbot_pkgs
+                run "Certbot (apache)" certbot --apache -d "${DOMAIN}" || true
+                flip_app_url_to_https
+                ;;
+            later)
+                section "User chose to install SSL later (Apache)."
+                ;;
+            assume)
+                section "Assuming SSL template for Apache - enabling SSL vhost"
+                install_certbot_pkgs
+                flip_app_url_to_https
+                ;;
+            *)   section "Prompt cancelled - skipping Apache SSL setup."
+                ;;
+        esac
 
-    mkdir -p "$(dirname "$LOG")"
-    touch "$LOG"
-    chmod 600 "$LOG"
-    exec > >(tee -a "$LOG") 2>&1
-    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
-    detect_os
-    if [[ "$CHOICE" == "install" || "$CHOICE" == "update" ]]; then
-        if ! have python3 || { [[ -z "$ARCHIVE_FILE" ]] && ! have curl; }; then
-            case "$DISTRO_ID" in debian|ubuntu) apt-get update ;; esac
-            pm_install python3 curl ca-certificates
-        fi
-        stage_release
-        pm_update_upgrade 0
-        install_essentials
     fi
 
-    if [[ "$CHOICE" == "install" ]]; then
-        deploy_release
+    app_maintenance_off
+
+    section "All done!"
+    echo
+    hr
+    echo "Summary:"
+    hr
+    echo "- Domain:       ${DOMAIN:-}"
+    echo "- App Path:     ${APP_DIR:-}"
+    echo "- Web server:   ${WEB:-}"
+    [[ "${certbot_choice:-}" != "later" && -n "${certbot_choice:-}" ]] && echo "- SSL Path:     /etc/letsencrypt/live/${DOMAIN:-}/"
+    php -v | grep -qi ioncube && echo "- ionCube:      enabled" || echo "- ionCube:      not detected"
+    echo "- DB:"
+    echo "-  Engine:      ${DB_ENGINE:-}"
+    echo "-  Connection:  ${DB_USER:-}@${DB_HOST:-}:${DB_PORT:-}/${DB_NAME:-}"
+    echo "- Logs:"
+    echo "-  Script:      ${LOG:-}"
+    echo "-  Spartan:     ${APP_DIR:-}/storage/logs/laravel.log"
+    [[ "${WEB:-}" == "nginx" ]] && echo "-  nginx:       /var/log/nginx/error.log" || echo "-  apache:      /var/log/httpd/error.log"
+    hr
+    echo "Useful Commands:"
+    hr
+    echo "- Check Services: systemctl status dezerx.service"
+    echo "- Check Cron:     crontab -l"
+    echo "- Check Logs:     tail -n 50 -f ${APP_DIR:-}/storage/logs/laravel.log"
+    hr
+    echo
+
+    exit 0
+elif [[ "$CHOICE" == "update" ]]; then
+    # Get all needed variables
+    app_maintenance_on
+    app_get_dir
+    app_get_var
+    detect_web_user_group
+
+    # Backup app
+    if ! create_backups; then
+        app_maintenance_off
+        die "Couldn't make backups. Aborting"
+    fi
+
+    safe_update() {
+        update_status=0
+        trap 'if [[ $update_status -eq 0 ]]; then restore_backups; fi' EXIT
+
+        download_and_extract
 
         install_php_stack
-        install_webserver
-        no_apache
-        install_nodejs_lts
-        install_db_engine
-        db_create
-        install_composer
-
-        detect_web_user_group
-        config_php_fpm
+        prepare_ioncube
         config_opcache
-        app_env_setup
-        app_install_steps
+        # Install and set perms
+        app_setup_dir
+        app_update_steps
         apply_permissions
         setup_cron
         setup_systemd_queue
 
-        configure_nginx_http_only
+        # Restart services
         if [[ "$WEB" == "nginx" ]]; then
-            case "$certbot_choice" in
-                install)
-                    install_certbot_pkgs
-                    run_certbot_webroot
-                    configure_nginx_ssl
-                    flip_app_url_to_https
-                    ;;
-                later)
-                    section "Chose HTTP only."
-                    ;;
-                assume)
-                    section "Assuming SSL – base config for HTTPS."
-                    install_certbot_pkgs
-                    create_self_signed_certs
-                    configure_nginx_ssl
-                    flip_app_url_to_https
-                    ;;
-                *)
-                    section "unexpected response – skipping SSL setup."
-                    ;;
-            esac
+            restart_php_fpm
+            run "Restart nginx" systemctl restart nginx
+        elif [[ "$WEB" == "apache" ]]; then
+            run "Restart Apache" systemctl restart apache2 || systemctl restart httpd
         else
-            case "$certbot_choice" in
-                install)
-                    install_certbot_pkgs
-                    run "Certbot (apache)" certbot --apache -d "${DOMAIN}" || true
-                    flip_app_url_to_https
-                    ;;
-                later)
-                    section "User chose to install SSL later (Apache)."
-                    ;;
-                assume)
-                    section "Assuming SSL template for Apache – enabling SSL vhost"
-                    install_certbot_pkgs
-                    flip_app_url_to_https
-                    ;;
-                *)   section "SSL setup skipped."
-                    ;;
-            esac
-
+            echo "Unknown web server, cannot restart." | tee -a "$LOG"
         fi
 
         app_maintenance_off
+        update_status=1
+
+        trap - EXIT
 
         section "All done!"
         echo
@@ -1951,6 +2174,7 @@ main(){
         echo "- App Path:     ${APP_DIR:-}"
         echo "- Web server:   ${WEB:-}"
         [[ "${certbot_choice:-}" != "later" && -n "${certbot_choice:-}" ]] && echo "- SSL Path:     /etc/letsencrypt/live/${DOMAIN:-}/"
+        php -v | grep -qi ioncube && echo "- ionCube:      enabled" || echo "- ionCube:      not detected"
         echo "- DB:"
         echo "-  Engine:      ${DB_ENGINE:-}"
         echo "-  Connection:  ${DB_USER:-}@${DB_HOST:-}:${DB_PORT:-}/${DB_NAME:-}"
@@ -1966,109 +2190,55 @@ main(){
         echo "- Check Logs:     tail -n 50 -f ${APP_DIR:-}/storage/logs/laravel.log"
         hr
         echo
-
-        exit 0
-    elif [[ "$CHOICE" == "update" ]]; then
-        validate_app_dir
-        app_get_var
-        detect_web_user_group
-
-        create_backups
-        safe_update() {
-            update_status=0
-            trap 'cleanup_release; if [[ $update_status -eq 0 ]]; then restore_backups; fi' EXIT
-            app_maintenance_on
-            deploy_release
-            install_php_stack
-            config_opcache
-
-            app_setup_dir
-            app_update_steps
-            apply_permissions
-            setup_cron
-            setup_systemd_queue
-
-            if [[ "$WEB" == "nginx" ]]; then
-                restart_php_fpm
-                run "Restart nginx" systemctl restart nginx
-            elif [[ "$WEB" == "apache" ]]; then
-                run "Restart Apache" systemctl restart apache2 || systemctl restart httpd
-            else
-                echo "Unknown web server, cannot restart." | tee -a "$LOG"
-            fi
-
-            app_maintenance_off
-            update_status=1
-
-            trap - EXIT
-
-            section "All done!"
-            echo
-            hr
-            echo "Summary:"
-            hr
-            echo "- Domain:       ${DOMAIN:-}"
-            echo "- App Path:     ${APP_DIR:-}"
-            echo "- Web server:   ${WEB:-}"
-            [[ "${certbot_choice:-}" != "later" && -n "${certbot_choice:-}" ]] && echo "- SSL Path:     /etc/letsencrypt/live/${DOMAIN:-}/"
-            echo "- DB:"
-            echo "-  Engine:      ${DB_ENGINE:-}"
-            echo "-  Connection:  ${DB_USER:-}@${DB_HOST:-}:${DB_PORT:-}/${DB_NAME:-}"
-            echo "- Logs:"
-            echo "-  Script:      ${LOG:-}"
-            echo "-  Spartan:     ${APP_DIR:-}/storage/logs/laravel.log"
-            [[ "${WEB:-}" == "nginx" ]] && echo "-  nginx:       /var/log/nginx/error.log" || echo "-  apache:      /var/log/httpd/error.log"
-            hr
-            echo "Useful Commands:"
-            hr
-            echo "- Check Services: systemctl status dezerx.service"
-            echo "- Check Cron:     crontab -l"
-            echo "- Check Logs:     tail -n 50 -f ${APP_DIR:-}/storage/logs/laravel.log"
-            hr
-            echo
-        }
-        safe_update
-        exit 0
-    elif [[ "$CHOICE" == "uninstall" ]]; then
-        validate_app_dir
-        if [[ -d "$APP_DIR" ]]; then
-            run "Remove application directory ${APP_DIR}" rm -rf "$APP_DIR"
-            echo "Application at ${APP_DIR} has been deleted."
-            echo "Note: Database and backups are NOT deleted."
-            exit 0
-        else
-            die "Application directory ${APP_DIR} does not exist."
-        fi
-    elif [[ "$CHOICE" == "test" ]]; then
-        echo "Ayarlar kontrol edildi."
-        echo
-        hr
-        echo "Summary:"
-        hr
-        echo "- Domain:       ${DOMAIN:-}"
-        echo "- App Path:     ${APP_DIR:-}"
-        echo "- Web server:   ${WEB:-}"
-        [[ "${certbot_choice:-}" != "later" && -n "${certbot_choice:-}" ]] && echo "- SSL Path:     /etc/letsencrypt/live/${DOMAIN:-}/"
-        echo "- DB:"
-        echo "-  Engine:      ${DB_ENGINE:-}"
-        echo "-  Connection:  ${DB_USER:-}@${DB_HOST:-}:${DB_PORT:-}/${DB_NAME:-}"
-        echo "- Logs:"
-        echo "-  Script:      ${LOG:-}"
-        echo "-  Spartan:     ${APP_DIR:-}/storage/logs/laravel.log"
-        [[ "${WEB:-}" == "nginx" ]] && echo "-  nginx:       /var/log/nginx/error.log" || echo "-  apache:      /var/log/httpd/error.log"
-        hr
-        echo "Useful Commands:"
-        hr
-        echo "- Check Services: systemctl status dezerx.service"
-        echo "- Check Cron:     crontab -l"
-        echo "- Check Logs:     tail -n 50 -f ${APP_DIR:-}/storage/logs/laravel.log"
-        hr
-        echo
-
+    }
+    safe_update
+    exit 0
+elif [[ "$CHOICE" == "uninstall" ]]; then
+    if [[ "$ASSUME_YES" == 0 ]]; then
+        echo "Are you sure you want to delete the application at ${APP_DIR}?" >&2
+        echo "This will NOT delete the database or any backups you may have created." >&2
+        echo "This action cannot be undone." >&2
+        confirm_yes "Delete ${APP_DIR} now?" || exit 1
+    fi
+    if [[ -d "$APP_DIR" ]]; then
+        run "Remove application directory ${APP_DIR}" rm -rf "$APP_DIR"
+        echo "Application at ${APP_DIR} has been deleted."
+        echo "Note: Database and backups are NOT deleted."
         exit 0
     else
-        echo "No valid choice made, exiting."
+        die "Application directory ${APP_DIR} does not exist."
     fi
-}
+elif [[ "$CHOICE" == "test" ]]; then
+    echo "test :3"
 
-main "$@" </dev/null
+    db_collect
+
+    echo
+    hr
+    echo "Summary:"
+    hr
+    echo "- Domain:       ${DOMAIN:-}"
+    echo "- App Path:     ${APP_DIR:-}"
+    echo "- Web server:   ${WEB:-}"
+    [[ "${certbot_choice:-}" != "later" && -n "${certbot_choice:-}" ]] && echo "- SSL Path:     /etc/letsencrypt/live/${DOMAIN:-}/"
+    php -v | grep -qi ioncube && echo "- ionCube:      enabled" || echo "- ionCube:      not detected"
+    echo "- DB:"
+    echo "-  Engine:      ${DB_ENGINE:-}"
+    echo "-  Connection:  ${DB_USER:-}@${DB_HOST:-}:${DB_PORT:-}/${DB_NAME:-}"
+    echo "- Logs:"
+    echo "-  Script:      ${LOG:-}"
+    echo "-  Spartan:     ${APP_DIR:-}/storage/logs/laravel.log"
+    [[ "${WEB:-}" == "nginx" ]] && echo "-  nginx:       /var/log/nginx/error.log" || echo "-  apache:      /var/log/httpd/error.log"
+    hr
+    echo "Useful Commands:"
+    hr
+    echo "- Check Services: systemctl status dezerx.service"
+    echo "- Check Cron:     crontab -l"
+    echo "- Check Logs:     tail -n 50 -f ${APP_DIR:-}/storage/logs/laravel.log"
+    hr
+    echo
+
+    exit 0
+else
+    echo "No valid choice made, exiting."
+fi
